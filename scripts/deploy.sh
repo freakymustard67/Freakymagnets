@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deploy Freakymagnets (node) + a standalone Cloudflare quick tunnel.
+# Deploy Freakymagnets (node) + a dedicated Cloudflare named tunnel when a
+# token file exists, otherwise a standalone Cloudflare quick tunnel.
 # Idempotent by default: already-running own processes (per .pid files) are reused.
 # Set FORCE_RESTART=1 (or pass --restart) to kill ONLY those own PIDs and restart.
 # Never touches any other cloudflared/process (e.g. configured tunnels).
@@ -10,6 +11,19 @@ PORT="${PORT:-8080}"
 HOST="${HOST:-127.0.0.1}"
 CACHE_DIR="${CACHE_DIR:-$ROOT/data/cache}"
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-/vercel/freeai-mcp/cloudflared}"
+CF_TUNNEL_TOKEN_FILE="${CF_TUNNEL_TOKEN_FILE:-/vercel/.cloudflared/freakymagnets-token}"
+NAMED_PUBLIC_URL="${NAMED_PUBLIC_URL:-https://stream.mustard.loc.cc}"
+NAMED_PUBLIC_URL="$(printf '%s' "$NAMED_PUBLIC_URL" | sed 's:/*$::')"
+PUBLIC_BASE_URL="${PUBLIC_BASE_URL:-}"
+PUBLIC_BASE_URL="$(printf '%s' "$PUBLIC_BASE_URL" | sed 's:/*$::')"
+
+# Named-tunnel mode iff the dedicated (0600) token file exists; token is never printed.
+USE_NAMED_TUNNEL=0
+[ -f "$CF_TUNNEL_TOKEN_FILE" ] && USE_NAMED_TUNNEL=1
+EFFECTIVE_PUBLIC_BASE_URL="$PUBLIC_BASE_URL"
+if [ "$USE_NAMED_TUNNEL" = "1" ] && [ -z "$EFFECTIVE_PUBLIC_BASE_URL" ]; then
+  EFFECTIVE_PUBLIC_BASE_URL="$NAMED_PUBLIC_URL"
+fi
 
 SERVER_LOG="$ROOT/freakymagnets.log"
 SERVER_PIDFILE="$ROOT/freakymagnets.pid"
@@ -52,11 +66,12 @@ kill_own() {
 }
 
 server_pid="$(running_pid "$SERVER_PIDFILE" 'server/index.js' || true)"
-tunnel_pid="$(running_pid "$TUNNEL_PIDFILE" 'tunnel --no-autoupdate --url' || true)"
+# Matches both modes (quick: --url, named: run --token-file); never matches other tunnels.
+tunnel_pid="$(running_pid "$TUNNEL_PIDFILE" 'tunnel --no-autoupdate' || true)"
 
 if [ "$FORCE_RESTART" = "1" ]; then
   kill_own "$SERVER_PIDFILE" 'server/index.js'
-  kill_own "$TUNNEL_PIDFILE" 'tunnel --no-autoupdate --url'
+  kill_own "$TUNNEL_PIDFILE" 'tunnel --no-autoupdate'
   server_pid=""; tunnel_pid=""
 fi
 
@@ -71,38 +86,51 @@ else
     printf "%s\n" "$$" > "$1"
     cd "$6" || exit 1
     exec env -u CACHE_CAP_GB -u CACHE_CAP_BYTES -u CACHE_CAP_FORCE \
-      PORT="$2" HOST="$3" CACHE_DIR="$4" node server/index.js >>"$5" 2>&1
-  ' _ "$SERVER_PIDFILE" "$PORT" "$HOST" "$CACHE_DIR" "$SERVER_LOG" "$ROOT"
+      PORT="$2" HOST="$3" CACHE_DIR="$4" PUBLIC_BASE_URL="$7" node server/index.js >>"$5" 2>&1
+  ' _ "$SERVER_PIDFILE" "$PORT" "$HOST" "$CACHE_DIR" "$SERVER_LOG" "$ROOT" "$EFFECTIVE_PUBLIC_BASE_URL"
   for _ in $(seq 1 20); do [ -f "$SERVER_PIDFILE" ] && break; sleep 0.2; done
   server_pid="$(cat "$SERVER_PIDFILE" 2>/dev/null || true)"
   echo "Freakymagnets pid=${server_pid:-unknown} log=$SERVER_LOG"
 fi
 
 if [ -n "$tunnel_pid" ]; then
-  echo "Quick tunnel already running (pid=$tunnel_pid), not double-starting."
+  echo "Tunnel already running (pid=$tunnel_pid), not double-starting."
 else
   rm -f "$TUNNEL_PIDFILE"
   [ -x "$CLOUDFLARED_BIN" ] || { echo "cloudflared not executable: $CLOUDFLARED_BIN" >&2; exit 1; }
   : > "$TUNNEL_LOG"
-  echo "Starting standalone quick tunnel -> http://127.0.0.1:$PORT ..."
-  setsid -f bash -c '
-    printf "%s\n" "$$" > "$1"
-    exec "$3" tunnel --no-autoupdate --url "$4" >>"$2" 2>&1
-  ' _ "$TUNNEL_PIDFILE" "$TUNNEL_LOG" "$CLOUDFLARED_BIN" "http://127.0.0.1:$PORT"
+  if [ "$USE_NAMED_TUNNEL" = "1" ]; then
+    echo "Starting named tunnel (token file: $CF_TUNNEL_TOKEN_FILE) -> http://127.0.0.1:$PORT ..."
+    setsid -f bash -c '
+      printf "%s\n" "$$" > "$1"
+      exec "$3" tunnel --no-autoupdate run --token-file "$4" >>"$2" 2>&1
+    ' _ "$TUNNEL_PIDFILE" "$TUNNEL_LOG" "$CLOUDFLARED_BIN" "$CF_TUNNEL_TOKEN_FILE"
+  else
+    echo "Starting standalone quick tunnel -> http://127.0.0.1:$PORT ..."
+    setsid -f bash -c '
+      printf "%s\n" "$$" > "$1"
+      exec "$3" tunnel --no-autoupdate --url "$4" >>"$2" 2>&1
+    ' _ "$TUNNEL_PIDFILE" "$TUNNEL_LOG" "$CLOUDFLARED_BIN" "http://127.0.0.1:$PORT"
+  fi
   for _ in $(seq 1 20); do [ -f "$TUNNEL_PIDFILE" ] && break; sleep 0.2; done
   tunnel_pid="$(cat "$TUNNEL_PIDFILE" 2>/dev/null || true)"
   echo "Tunnel pid=${tunnel_pid:-unknown} log=$TUNNEL_LOG"
 fi
 
-echo "Waiting up to 20s for trycloudflare URL..."
 public_url=""
-for _ in $(seq 1 40); do
-  if [ -f "$TUNNEL_LOG" ]; then
-    public_url="$(grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true)"
-  fi
-  [ -n "$public_url" ] && break
-  sleep 0.5
-done
+if [ "$USE_NAMED_TUNNEL" = "1" ]; then
+  public_url="$EFFECTIVE_PUBLIC_BASE_URL"
+  echo "Named tunnel mode (no trycloudflare URL to wait for)."
+else
+  echo "Waiting up to 20s for trycloudflare URL..."
+  for _ in $(seq 1 40); do
+    if [ -f "$TUNNEL_LOG" ]; then
+      public_url="$(grep -Eo 'https://[A-Za-z0-9.-]+\.trycloudflare\.com' "$TUNNEL_LOG" 2>/dev/null | tail -n 1 || true)"
+    fi
+    [ -n "$public_url" ] && break
+    sleep 0.5
+  done
+fi
 
 echo "Local URL:  http://127.0.0.1:$PORT"
 if [ -n "$public_url" ]; then
