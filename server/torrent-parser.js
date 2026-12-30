@@ -1,0 +1,462 @@
+import path from 'node:path';
+
+export const DEFAULT_TRACKERS = Object.freeze([
+  'udp://tracker.opentrackr.org:1337/announce',
+  'udp://open.stealth.si:80/announce',
+  'udp://tracker.torrent.eu.org:451/announce',
+  'udp://exodus.desync.com:6969/announce',
+  'udp://tracker.moeking.me:6969/announce',
+  'udp://explodie.org:6969/announce',
+  'udp://open.demonii.com:1337/announce',
+  'udp://tracker.openbittorrent.com:6969/announce',
+  'http://tracker.openbittorrent.com:80/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+  'wss://tracker.openwebtorrent.com',
+  'wss://tracker.btorrent.xyz',
+  'wss://tracker.fastcast.nz',
+]);
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const HEX_HASH_RE = /^[a-fA-F0-9]{40}$/;
+const BASE32_HASH_RE = /^[A-Za-z2-7]{32}$/;
+const JOB_ID_RE = /^[a-f0-9]{40}-(?:auto|\d+)$/;
+
+const MIME_MAP = Object.freeze({
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.ts': 'video/mp2t',
+  '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
+  '.srt': 'application/x-subrip',
+  '.vtt': 'text/vtt; charset=utf-8',
+});
+
+export const VIDEO_EXTENSIONS = new Set(['.mkv', '.mp4', '.m4v', '.webm', '.avi', '.mov', '.ts']);
+
+/**
+ * Convert a 32-char RFC 4648 base32 string into a 40-char lowercase hex string.
+ */
+export function base32ToHex(input) {
+  const clean = String(input || '').trim().toUpperCase().replace(/=+$/, '');
+  if (!BASE32_HASH_RE.test(clean)) {
+    throw new Error('Invalid base32 infoHash');
+  }
+
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+
+  for (let i = 0; i < clean.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx === -1) throw new Error('Invalid base32 character in infoHash');
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+
+  if (bytes.length !== 20) {
+    throw new Error('Decoded base32 infoHash must be 20 bytes');
+  }
+
+  return Buffer.from(bytes).toString('hex');
+}
+
+/**
+ * Normalize and validate an infoHash (40-char hex or 32-char base32).
+ * Returns lowercase 40-char hex string or throws.
+ */
+export function normalizeInfoHash(input) {
+  const raw = String(input || '').trim();
+  if (HEX_HASH_RE.test(raw)) {
+    return raw.toLowerCase();
+  }
+  if (BASE32_HASH_RE.test(raw)) {
+    return base32ToHex(raw);
+  }
+  throw new Error('Invalid infoHash: expected 40-char hex or 32-char base32');
+}
+
+export function isValidInfoHash(input) {
+  try {
+    normalizeInfoHash(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build a deterministic, path-safe job ID for an infoHash + optional fileIdx.
+ */
+export function jobIdFor(infoHash, fileIdx = null) {
+  const hash = normalizeInfoHash(infoHash);
+  if (fileIdx === null || fileIdx === undefined || fileIdx === '' || fileIdx === 'auto') {
+    return `${hash}-auto`;
+  }
+  const idx = Number(fileIdx);
+  if (!Number.isInteger(idx) || idx < 0) {
+    return `${hash}-auto`;
+  }
+  return `${hash}-${idx}`;
+}
+
+export function isValidJobId(id) {
+  return typeof id === 'string' && JOB_ID_RE.test(id);
+}
+
+/**
+ * Strip path separators, traversal sequences, and control chars from a filename.
+ */
+export function safeFilename(name, fallback = 'video.mkv') {
+  const raw = String(name || '');
+  // Remove path components first using both POSIX and Windows separators
+  const base = raw.split(/[\\/]/).pop() || '';
+  // Remove ASCII control characters, reserved filename chars, and quotes
+  let cleaned = base
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Strip leading dots/spaces to avoid hidden files or ".."
+  cleaned = cleaned.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return fallback;
+  }
+
+  if (cleaned.length > 180) {
+    const ext = path.extname(cleaned);
+    const safeExt = ext.length <= 12 ? ext : '';
+    const stem = cleaned.slice(0, 180 - safeExt.length).replace(/[.\s]+$/, '');
+    return `${stem || 'file'}${safeExt}`;
+  }
+
+  return cleaned;
+}
+
+export function mimeTypeForFilename(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return MIME_MAP[ext] || 'application/octet-stream';
+}
+
+export function isVideoFilename(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  return VIDEO_EXTENSIONS.has(ext);
+}
+
+/**
+ * Build a magnet URI with validated infoHash, optional display name, and deduplicated trackers.
+ */
+export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
+  const hash = normalizeInfoHash(infoHash);
+  const parts = [`xt=urn:btih:${hash}`];
+
+  const displayName = String(name || '').trim();
+  if (displayName) {
+    parts.push(`dn=${encodeURIComponent(displayName)}`);
+  }
+
+  const seenTrackers = new Set();
+  for (const tracker of [...trackers, ...DEFAULT_TRACKERS]) {
+    const trimmed = String(tracker || '').trim();
+    if (!trimmed || seenTrackers.has(trimmed)) continue;
+    if (!/^(udp|http|https|wss|ws):\/\//i.test(trimmed)) continue;
+    seenTrackers.add(trimmed);
+    parts.push(`tr=${encodeURIComponent(trimmed)}`);
+  }
+
+  return `magnet:?${parts.join('&')}`;
+}
+
+/**
+ * Safely parse a user-supplied magnet: URI.
+ * Extracts normalized lowercase hex infoHash, display name, and tracker URLs.
+ */
+export function parseMagnet(magnetUri) {
+  const raw = String(magnetUri || '').trim();
+  if (!/^magnet:\?/i.test(raw)) {
+    throw new Error('Invalid magnet URI: must start with "magnet:?"');
+  }
+
+  const query = raw.slice(raw.indexOf('?') + 1);
+  const params = new URLSearchParams(query);
+
+  const xtValues = params.getAll('xt');
+  let infoHash = null;
+  for (const xt of xtValues) {
+    const match = /^urn:btih:([a-zA-Z0-9]+)$/i.exec(xt.trim());
+    if (match) {
+      infoHash = normalizeInfoHash(match[1]);
+      break;
+    }
+  }
+
+  if (!infoHash) {
+    throw new Error('Invalid magnet URI: missing or unsupported urn:btih infoHash');
+  }
+
+  const dn = params.get('dn') ? String(params.get('dn')).trim() : '';
+  const trackers = [];
+  const seen = new Set();
+  for (const tr of params.getAll('tr')) {
+    const cleaned = String(tr || '').trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    if (!/^(udp|http|https|wss|ws):\/\//i.test(cleaned)) continue;
+    seen.add(cleaned);
+    trackers.push(cleaned);
+  }
+
+  return {
+    infoHash,
+    name: dn,
+    trackers,
+    magnet: buildMagnet({ infoHash, name: dn, trackers }),
+  };
+}
+
+export function formatBytes(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const exp = Math.min(units.length - 1, Math.floor(Math.log(num) / Math.log(1024)));
+  const val = num / (1024 ** exp);
+  return `${val >= 10 || exp === 0 ? val.toFixed(1) : val.toFixed(2)} ${units[exp]}`;
+}
+
+export function parseSizeToBytes(text) {
+  const match = /(\d+(?:[.,]\d+)?)\s*(TB|TiB|GB|GiB|MB|MiB|KB|KiB|B)\b/i.exec(String(text || ''));
+  if (!match) return { sizeBytes: 0, sizeLabel: '' };
+  const amount = Number.parseFloat(match[1].replace(',', '.'));
+  if (!Number.isFinite(amount) || amount < 0) return { sizeBytes: 0, sizeLabel: '' };
+  const unit = match[2].toUpperCase();
+  const multipliers = {
+    B: 1,
+    KB: 1024,
+    KIB: 1024,
+    MB: 1024 ** 2,
+    MIB: 1024 ** 2,
+    GB: 1024 ** 3,
+    GIB: 1024 ** 3,
+    TB: 1024 ** 4,
+    TIB: 1024 ** 4,
+  };
+  const bytes = Math.round(amount * (multipliers[unit] || 1));
+  return { sizeBytes: bytes, sizeLabel: `${match[1].replace(',', '.')} ${unit.replace('IB', 'B')}` };
+}
+
+function parseQuality(text) {
+  const t = String(text || '');
+  if (/\b(2160p|4k|uhd)\b/i.test(t)) return '4K';
+  if (/\b1440p\b/i.test(t)) return '1440p';
+  if (/\b1080p\b/i.test(t)) return '1080p';
+  if (/\b720p\b/i.test(t)) return '720p';
+  if (/\b480p\b/i.test(t)) return '480p';
+  if (/\b(360p|sd|dvdrip|hdcam|camrip|cam|ts)\b/i.test(t)) return 'SD';
+  return 'Unknown';
+}
+
+function qualityRank(quality) {
+  switch (quality) {
+    case '4K': return 6;
+    case '1440p': return 5;
+    case '1080p': return 4;
+    case '720p': return 3;
+    case '480p': return 2;
+    case 'SD': return 1;
+    default: return 0;
+  }
+}
+
+function parseHdr(text) {
+  const t = String(text || '');
+  const tags = [];
+  if (/\b(dv|dovi|dolby[\s._-]*vision)\b/i.test(t)) tags.push('DV');
+  if (/\bhdr10\+/i.test(t)) tags.push('HDR10+');
+  else if (/\bhdr10\b/i.test(t)) tags.push('HDR10');
+  else if (/\bhdr\b/i.test(t)) tags.push('HDR');
+  if (/\bhlg\b/i.test(t)) tags.push('HLG');
+  return tags.length ? tags.join(' / ') : '';
+}
+
+function parseCodec(text) {
+  const t = String(text || '');
+  if (/\bav1\b/i.test(t)) return 'AV1';
+  if (/\b(hevc|h\.?265|x265)\b/i.test(t)) return 'HEVC';
+  if (/\b(avc|h\.?264|x264)\b/i.test(t)) return 'H.264';
+  if (/\bxvid\b/i.test(t)) return 'XviD';
+  if (/\bremux\b/i.test(t)) return 'REMUX';
+  return '';
+}
+
+function parseSeeders(text) {
+  const t = String(text || '');
+  const patterns = [
+    /👤\s*(\d+)/u,
+    /\bseeders?\s*[:\-]?\s*(\d+)/i,
+    /\bseeds?\s*[:\-]?\s*(\d+)/i,
+    /\bS:\s*(\d+)/i,
+  ];
+  for (const re of patterns) {
+    const match = re.exec(t);
+    if (match) {
+      return Number.parseInt(match[1], 10);
+    }
+  }
+  return 0;
+}
+
+function parseProvider(rawName, rawTitle) {
+  const t = String(rawTitle || '');
+  const gearMatch = /⚙️\s*([^\n\r|]+)/u.exec(t);
+  if (gearMatch) return gearMatch[1].trim();
+  const indexerMatch = /🔎\s*([^\n\r|]+)/u.exec(t);
+  if (indexerMatch) return indexerMatch[1].trim();
+
+  const firstLine = String(rawName || '').split('\n')[0].trim();
+  if (firstLine) {
+    return firstLine.replace(/\s*(4k|2160p|1440p|1080p|720p|480p|hdr|dv).*/i, '').trim() || firstLine;
+  }
+  return 'Unknown';
+}
+
+const LANG_FLAG_MAP = Object.freeze({
+  '🇬🇧': 'English',
+  '🇺🇸': 'English',
+  '🇪🇸': 'Spanish',
+  '🇲🇽': 'Spanish',
+  '🇫🇷': 'French',
+  '🇩🇪': 'German',
+  '🇮🇹': 'Italian',
+  '🇵🇹': 'Portuguese',
+  '🇧🇷': 'Portuguese',
+  '🇷🇺': 'Russian',
+  '🇯🇵': 'Japanese',
+  '🇰🇷': 'Korean',
+  '🇨🇳': 'Chinese',
+  '🇮🇳': 'Hindi',
+  '🇵🇱': 'Polish',
+  '🇳🇱': 'Dutch',
+  '🇸🇪': 'Swedish',
+  '🇹🇷': 'Turkish',
+  '🇸🇦': 'Arabic',
+});
+
+function parseLanguages(text) {
+  const t = String(text || '');
+  const found = new Set();
+  for (const [flag, lang] of Object.entries(LANG_FLAG_MAP)) {
+    if (t.includes(flag)) found.add(lang);
+  }
+  if (/\bmulti\b/i.test(t)) found.add('Multi');
+  if (/\bdual[\s._-]?audio\b/i.test(t)) found.add('Dual Audio');
+  if (/\beng(lish)?\b/i.test(t) && found.size === 0) found.add('English');
+  return [...found];
+}
+
+function extractTrackersFromSources(sources) {
+  if (!Array.isArray(sources)) return [];
+  const trackers = [];
+  for (const entry of sources) {
+    if (typeof entry === 'string' && entry.startsWith('tracker:')) {
+      trackers.push(entry.slice('tracker:'.length).trim());
+    }
+  }
+  return trackers;
+}
+
+/**
+ * Parse a Torrentio or Comet stream entry into a normalized stream object.
+ * Returns null if the entry lacks a valid infoHash.
+ */
+export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+
+  let infoHash;
+  try {
+    infoHash = normalizeInfoHash(raw.infoHash);
+  } catch {
+    return null;
+  }
+
+  const rawName = String(raw.name || '');
+  const rawTitle = String(raw.title || raw.description || '');
+  const combined = `${rawName}\n${rawTitle}`;
+
+  const rawFileIdx = raw.fileIdx;
+  const fileIdx = Number.isInteger(rawFileIdx) && rawFileIdx >= 0 ? rawFileIdx : null;
+
+  const titleLines = rawTitle.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const firstTitleLine = titleLines[0] || defaultTitle || rawName.replace(/\n/g, ' ').trim();
+
+  const behaviorFilename = raw.behaviorHints?.filename
+    ? String(raw.behaviorHints.filename).trim()
+    : '';
+  const filename = behaviorFilename
+    ? safeFilename(behaviorFilename)
+    : safeFilename(firstTitleLine, `${infoHash.slice(0, 8)}.mkv`);
+
+  const sizeInfo = (() => {
+    if (Number.isFinite(raw.behaviorHints?.videoSize) && raw.behaviorHints.videoSize > 0) {
+      return {
+        sizeBytes: Math.round(raw.behaviorHints.videoSize),
+        sizeLabel: formatBytes(raw.behaviorHints.videoSize),
+      };
+    }
+    const parsed = parseSizeToBytes(rawTitle);
+    if (parsed.sizeBytes > 0) return parsed;
+    return parseSizeToBytes(rawName);
+  })();
+
+  const quality = parseQuality(combined);
+  const hdr = parseHdr(combined);
+  const codec = parseCodec(combined);
+  const seeders = parseSeeders(rawTitle) || parseSeeders(rawName);
+  const provider = parseProvider(rawName, rawTitle);
+  const languages = parseLanguages(combined);
+  const extraTrackers = extractTrackersFromSources(raw.sources);
+
+  const magnet = buildMagnet({
+    infoHash,
+    name: behaviorFilename || firstTitleLine || defaultTitle,
+    trackers: extraTrackers,
+  });
+
+  return {
+    infoHash,
+    fileIdx,
+    magnet,
+    quality,
+    hdr,
+    codec,
+    seeders,
+    sizeBytes: sizeInfo.sizeBytes,
+    sizeLabel: sizeInfo.sizeLabel || (sizeInfo.sizeBytes > 0 ? formatBytes(sizeInfo.sizeBytes) : ''),
+    provider,
+    languages,
+    filename,
+    name: rawName.replace(/\s+/g, ' ').trim(),
+    title: firstTitleLine,
+    rawName,
+    rawTitle,
+  };
+}
+
+/**
+ * Sort parsed streams: best quality -> highest seeders -> largest size.
+ */
+export function sortStreams(streams) {
+  return [...streams].sort((a, b) => {
+    const qDiff = qualityRank(b.quality) - qualityRank(a.quality);
+    if (qDiff !== 0) return qDiff;
+    const sDiff = (b.seeders || 0) - (a.seeders || 0);
+    if (sDiff !== 0) return sDiff;
+    return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+  });
+}

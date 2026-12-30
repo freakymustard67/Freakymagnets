@@ -1,0 +1,231 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+export const GiB = 1024 ** 3;
+export const MiB = 1024 ** 2;
+
+const MIN_CAP_BYTES = 2 * GiB;
+const MAX_AUTO_CAP_BYTES = 50 * GiB;
+const AUTO_HEADROOM_BYTES = 12 * GiB;
+const HARD_HEADROOM_BYTES = 4 * GiB;
+const DEFAULT_MIN_FREE_BYTES = 5 * GiB;
+
+/**
+ * Load .env file if present using Node's built-in loader (Node >= 20.12 / 24).
+ */
+export function loadDotEnv(envPath = path.resolve(process.cwd(), '.env')) {
+  try {
+    if (typeof process.loadEnvFile === 'function' && fs.existsSync(envPath)) {
+      process.loadEnvFile(envPath);
+    }
+  } catch {
+    // Ignore missing or unreadable .env files
+  }
+}
+
+function findExistingAncestor(targetPath) {
+  let current = path.resolve(targetPath);
+  while (true) {
+    try {
+      if (fs.existsSync(current)) return current;
+    } catch {
+      // continue walking upward
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return path.sep;
+    current = parent;
+  }
+}
+
+/**
+ * Detect free & total disk bytes for the filesystem backing `dirPath`.
+ * Prefers `fs.statfsSync`, falling back to `df -Pk`.
+ */
+export function detectDiskStats(dirPath) {
+  const probePath = findExistingAncestor(dirPath);
+
+  if (typeof fs.statfsSync === 'function') {
+    try {
+      const stats = fs.statfsSync(probePath);
+      const blockSize = Number(stats.bsize) || Number(stats.frsize) || 4096;
+      const totalDiskBytes = Math.max(0, Math.floor(Number(stats.blocks) * blockSize));
+      const freeDiskBytes = Math.max(0, Math.floor(Number(stats.bavail ?? stats.bfree) * blockSize));
+      if (totalDiskBytes > 0) {
+        return { freeDiskBytes, totalDiskBytes, source: 'statfs' };
+      }
+    } catch {
+      // fall through to df
+    }
+  }
+
+  try {
+    const out = execFileSync('df', ['-Pk', probePath], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    const lines = out.trim().split('\n');
+    if (lines.length >= 2) {
+      const parts = lines[lines.length - 1].trim().split(/\s+/);
+      const totalKb = Number(parts[1]);
+      const availKb = Number(parts[3]);
+      if (Number.isFinite(totalKb) && Number.isFinite(availKb) && totalKb > 0) {
+        return {
+          totalDiskBytes: Math.floor(totalKb * 1024),
+          freeDiskBytes: Math.max(0, Math.floor(availKb * 1024)),
+          source: 'df',
+        };
+      }
+    }
+  } catch {
+    // ignore df failure
+  }
+
+  return {
+    freeDiskBytes: 20 * GiB,
+    totalDiskBytes: 50 * GiB,
+    source: 'fallback',
+  };
+}
+
+/**
+ * Pure cache cap computation helper.
+ * Auto formula: min(50 GiB, max(2 GiB, freeDiskBytes - 12 GiB)).
+ * Explicit override is clamped to <= max(2 GiB, freeDiskBytes - 4 GiB) unless force=true.
+ */
+export function computeCacheCap({
+  freeDiskBytes,
+  totalDiskBytes,
+  envCapBytes,
+  envCapGb,
+  force = false,
+  envMinFreeBytes,
+}) {
+  const safeFree = Number.isFinite(freeDiskBytes) && freeDiskBytes >= 0 ? Math.floor(freeDiskBytes) : 0;
+  const safeTotal = Number.isFinite(totalDiskBytes) && totalDiskBytes >= 0 ? Math.floor(totalDiskBytes) : 0;
+
+  const autoCapBytes = Math.min(
+    MAX_AUTO_CAP_BYTES,
+    Math.max(MIN_CAP_BYTES, safeFree - AUTO_HEADROOM_BYTES),
+  );
+
+  let targetCapBytes = autoCapBytes;
+  let isExplicit = false;
+
+  if (envCapBytes !== undefined && envCapBytes !== null && envCapBytes !== '') {
+    const parsed = Number(envCapBytes);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      targetCapBytes = Math.floor(parsed);
+      isExplicit = true;
+    }
+  } else if (envCapGb !== undefined && envCapGb !== null && envCapGb !== '') {
+    const parsedGb = Number(envCapGb);
+    if (Number.isFinite(parsedGb) && parsedGb > 0) {
+      targetCapBytes = Math.floor(parsedGb * GiB);
+      isExplicit = true;
+    }
+  }
+
+  let capBytes = targetCapBytes;
+  let clamped = false;
+
+  if (isExplicit && !force) {
+    const maxSafeBytes = Math.max(MIN_CAP_BYTES, safeFree - HARD_HEADROOM_BYTES);
+    if (capBytes > maxSafeBytes) {
+      capBytes = maxSafeBytes;
+      clamped = true;
+    }
+  }
+
+  const defaultMinFree = safeTotal > 0
+    ? Math.min(DEFAULT_MIN_FREE_BYTES, Math.floor(safeTotal * 0.1))
+    : DEFAULT_MIN_FREE_BYTES;
+
+  let minFreeDiskBytes = defaultMinFree;
+  if (envMinFreeBytes !== undefined && envMinFreeBytes !== null && envMinFreeBytes !== '') {
+    const parsed = Number(envMinFreeBytes);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      minFreeDiskBytes = Math.floor(parsed);
+    }
+  }
+
+  return {
+    capBytes,
+    targetCapBytes,
+    autoCapBytes,
+    minFreeDiskBytes,
+    freeDiskBytes: safeFree,
+    totalDiskBytes: safeTotal,
+    isExplicit,
+    clamped,
+    force: Boolean(force),
+  };
+}
+
+function parseIntOrDefault(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const parsed = Number.parseInt(String(value), 10);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function stripTrailingSlash(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
+}
+
+/**
+ * Load application configuration from env with optional overrides.
+ */
+export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
+  if (!skipDotEnv && env === process.env) {
+    loadDotEnv();
+  }
+
+  const cacheDir = path.resolve(process.cwd(), env.CACHE_DIR || './data/cache');
+  const disk = detectDiskStats(cacheDir);
+  const forceCap = env.CACHE_CAP_FORCE === '1' || String(env.CACHE_CAP_FORCE || '').toLowerCase() === 'true';
+
+  const capInfo = computeCacheCap({
+    freeDiskBytes: disk.freeDiskBytes,
+    totalDiskBytes: disk.totalDiskBytes,
+    envCapBytes: env.CACHE_CAP_BYTES,
+    envCapGb: env.CACHE_CAP_GB,
+    force: forceCap,
+    envMinFreeBytes: env.MIN_FREE_DISK_BYTES,
+  });
+
+  const downloadLimitRaw = parseIntOrDefault(env.WEBTORRENT_DOWNLOAD_LIMIT, -1);
+  const uploadLimitRaw = parseIntOrDefault(env.WEBTORRENT_UPLOAD_LIMIT, -1);
+
+  return {
+    port: parseIntOrDefault(env.PORT, 8080),
+    host: (env.HOST || '0.0.0.0').trim(),
+    publicBaseUrl: stripTrailingSlash(env.PUBLIC_BASE_URL || ''),
+    accessToken: (env.ACCESS_TOKEN || '').trim(),
+
+    cacheDir,
+    cacheCapBytes: capInfo.capBytes,
+    targetCapBytes: capInfo.targetCapBytes,
+    autoCapBytes: capInfo.autoCapBytes,
+    minFreeDiskBytes: capInfo.minFreeDiskBytes,
+    freeDiskBytes: capInfo.freeDiskBytes,
+    totalDiskBytes: capInfo.totalDiskBytes,
+    cacheCapForced: capInfo.force,
+    cacheCapClamped: capInfo.clamped,
+    cacheCapExplicit: capInfo.isExplicit,
+    diskSource: disk.source,
+
+    torrentioBaseUrl: stripTrailingSlash(env.TORRENTIO_BASE_URL || 'https://torrentio.strem.fun'),
+    torrentioConfig: String(env.TORRENTIO_CONFIG || '').trim().replace(/^\/+|\/+$/g, ''),
+    cometBaseUrl: stripTrailingSlash(env.COMET_BASE_URL || 'https://comet.elfhosted.com'),
+    cinemetaBaseUrl: stripTrailingSlash(env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io'),
+
+    maxConns: Math.max(10, parseIntOrDefault(env.WEBTORRENT_MAX_CONNS, 80)),
+    downloadLimit: downloadLimitRaw > 0 ? downloadLimitRaw : -1,
+    uploadLimit: uploadLimitRaw > 0 ? uploadLimitRaw : -1,
+    metadataTimeoutMs: Math.max(5000, parseIntOrDefault(env.METADATA_TIMEOUT_MS, 90000)),
+  };
+}
+
+export const config = loadConfig();
+export default config;

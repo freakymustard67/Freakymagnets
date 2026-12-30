@@ -1,0 +1,390 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { loadConfig } from './config.js';
+import { DiskCacheManager } from './cache.js';
+import { UpstreamClient, UpstreamValidationError } from './upstream.js';
+import { LeecherManager } from './leecher.js';
+import { isValidJobId } from './torrent-parser.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
+
+const SSE_INTERVAL_MS = 1500;
+const SSE_HEARTBEAT_MS = 15_000;
+
+function derivePublicBaseUrl(req, configuredBaseUrl) {
+  if (configuredBaseUrl) return configuredBaseUrl;
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto = protoHeader
+    ? String(protoHeader).split(',')[0].trim()
+    : (req.protocol || 'http');
+  const hostHeader = req.headers['x-forwarded-host'] || req.headers.host;
+  const host = hostHeader ? String(hostHeader).split(',')[0].trim() : 'localhost';
+  return `${proto}://${host}`;
+}
+
+function timingSafeEquals(a, b) {
+  const bufA = Buffer.from(String(a || ''));
+  const bufB = Buffer.from(String(b || ''));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createAuthMiddleware(accessToken) {
+  if (!accessToken) {
+    return (_req, _res, next) => next();
+  }
+  return (req, res, next) => {
+    const authHeader = String(req.headers.authorization || '');
+    let provided = '';
+    if (/^Bearer\s+/i.test(authHeader)) {
+      provided = authHeader.replace(/^Bearer\s+/i, '').trim();
+    } else if (typeof req.query?.token === 'string') {
+      provided = req.query.token.trim();
+    }
+
+    if (!provided || !timingSafeEquals(provided, accessToken)) {
+      res.status(401).json({ error: 'Unauthorized: valid access token required' });
+      return;
+    }
+    next();
+  };
+}
+
+/**
+ * Create the Express app and backing managers.
+ * Accepts optional overrides for testing.
+ */
+export function createApp({
+  config = loadConfig(),
+  publicDir = DEFAULT_PUBLIC_DIR,
+  fetchImpl = globalThis.fetch,
+  webTorrentFactory = null,
+  maintenanceIntervalMs = 30_000,
+} = {}) {
+  const cache = new DiskCacheManager({
+    cacheDir: config.cacheDir,
+    capBytes: config.cacheCapBytes,
+    targetCapBytes: config.targetCapBytes,
+    minFreeDiskBytes: config.minFreeDiskBytes,
+    envCapBytes: config.cacheCapExplicit ? config.targetCapBytes : undefined,
+    forceCap: config.cacheCapForced,
+    maintenanceIntervalMs,
+  }).init();
+
+  const upstream = new UpstreamClient({
+    cinemetaBaseUrl: config.cinemetaBaseUrl,
+    torrentioBaseUrl: config.torrentioBaseUrl,
+    torrentioConfig: config.torrentioConfig,
+    cometBaseUrl: config.cometBaseUrl,
+    fetchImpl,
+  });
+
+  const leecher = new LeecherManager({
+    cache,
+    maxConns: config.maxConns,
+    downloadLimit: config.downloadLimit,
+    uploadLimit: config.uploadLimit,
+    metadataTimeoutMs: config.metadataTimeoutMs,
+    webTorrentFactory,
+  }).init();
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', true);
+
+  // Security headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  // Strict JSON body limit
+  app.use(express.json({ limit: '64kb' }));
+
+  const requireAuth = createAuthMiddleware(config.accessToken);
+
+  // Public health check (exempt from ACCESS_TOKEN)
+  app.get('/api/health', (_req, res) => {
+    const cacheStats = cache.getStats();
+    res.json({
+      ok: true,
+      nodeVersion: process.version,
+      uptimeSeconds: Math.floor(process.uptime()),
+      authRequired: Boolean(config.accessToken),
+      cache: cacheStats,
+      jobsCount: leecher.jobs.size,
+    });
+  });
+
+  // Protect remaining /api/* and /dl/* routes when ACCESS_TOKEN is configured
+  app.use('/api', requireAuth);
+  app.use('/dl', requireAuth);
+
+  // Discovery endpoints
+  app.get('/api/catalog/:type/:catalogId', async (req, res, next) => {
+    try {
+      const result = await upstream.fetchCatalog({
+        type: req.params.type,
+        catalogId: req.params.catalogId,
+        search: req.query.search,
+        genre: req.query.genre,
+        skip: req.query.skip,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/meta/:type/:id', async (req, res, next) => {
+    try {
+      const result = await upstream.fetchMeta({
+        type: req.params.type,
+        id: req.params.id,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/streams/:type/:id', async (req, res, next) => {
+    try {
+      const result = await upstream.fetchStreams({
+        type: req.params.type,
+        id: req.params.id,
+      });
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Leech / Job endpoints
+  app.post('/api/leech', async (req, res, next) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ error: 'Request body must be a JSON object' });
+        return;
+      }
+      if (!body.magnet && !body.infoHash) {
+        res.status(400).json({ error: 'Provide either "magnet" or "infoHash"' });
+        return;
+      }
+
+      const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
+      const { job, reused } = await leecher.startJob(body, baseUrl);
+      res.status(reused ? 200 : 202).json({ job, reused });
+    } catch (err) {
+      if (
+        err.message?.includes('Invalid magnet') ||
+        err.message?.includes('Invalid infoHash') ||
+        err.message?.includes('required')
+      ) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      next(err);
+    }
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
+    res.json({
+      jobs: leecher.listJobs(baseUrl),
+      cache: cache.getStats({ includeEntries: true }),
+    });
+  });
+
+  app.get('/api/jobs/:id', (req, res) => {
+    const id = req.params.id;
+    if (!isValidJobId(id)) {
+      res.status(400).json({ error: 'Invalid job ID' });
+      return;
+    }
+    const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
+    const job = leecher.getJob(id, baseUrl);
+    if (!job) {
+      res.status(404).json({ error: 'Job not found' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/jobs/:id', (req, res) => {
+    const id = req.params.id;
+    if (!isValidJobId(id)) {
+      res.status(400).json({ error: 'Invalid job ID' });
+      return;
+    }
+    leecher.removeJob(id);
+    res.json({
+      ok: true,
+      cache: cache.getStats(),
+    });
+  });
+
+  // SSE live updates
+  app.get('/api/events', (req, res) => {
+    const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const sendSnapshot = () => {
+      const payload = JSON.stringify({
+        jobs: leecher.listJobs(baseUrl),
+        cache: cache.getStats({ includeEntries: true }),
+      });
+      res.write(`event: state\ndata: ${payload}\n\n`);
+    };
+
+    sendSnapshot();
+    const stateTimer = setInterval(sendSnapshot, SSE_INTERVAL_MS);
+    const heartbeatTimer = setInterval(() => {
+      res.write(': heartbeat\n\n');
+    }, SSE_HEARTBEAT_MS);
+
+    req.on('close', () => {
+      clearInterval(stateTimer);
+      clearInterval(heartbeatTimer);
+    });
+  });
+
+  // Cache endpoints
+  app.get('/api/cache', (_req, res) => {
+    res.json(cache.getStats({ includeEntries: true }));
+  });
+
+  app.delete('/api/cache/:id', (req, res) => {
+    const id = req.params.id;
+    if (!isValidJobId(id)) {
+      res.status(400).json({ error: 'Invalid cache ID' });
+      return;
+    }
+    leecher.removeJob(id);
+    res.json({
+      ok: true,
+      cache: cache.getStats({ includeEntries: true }),
+    });
+  });
+
+  app.post('/api/cache/purge', (_req, res) => {
+    const result = cache.purge({ protectedIds: leecher.getProtectedIds() });
+    for (const id of result.removed) {
+      leecher.jobs.delete(id);
+    }
+    res.json({
+      ok: true,
+      removed: result.removed,
+      freedBytes: result.freedBytes,
+      cache: result.stats ?? cache.getStats({ includeEntries: true }),
+    });
+  });
+
+  // Direct HTTP streaming & downloads
+  const handleStream = (req, res, next) => {
+    const download = req.query.download === '1' || req.query.download === 'true';
+    leecher.streamJob(req.params.id, req, res, { download }).catch(next);
+  };
+
+  app.route('/dl/:id').get(handleStream).head(handleStream);
+  app.route('/dl/:id/:filename').get(handleStream).head(handleStream);
+
+  // Unknown API / DL routes return JSON 404 (never SPA index.html)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
+  });
+  app.use('/dl', (_req, res) => {
+    res.status(404).json({ error: 'Download endpoint not found' });
+  });
+
+  // Static frontend assets
+  if (fs.existsSync(publicDir)) {
+    app.use(express.static(publicDir, { index: 'index.html', dotfiles: 'ignore' }));
+  }
+
+  // SPA fallback
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    const indexPath = path.join(publicDir, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      res.sendFile(indexPath);
+      return;
+    }
+    res.status(404).json({ error: 'Not found' });
+  });
+
+  // Global error handler (never leak stack traces)
+  app.use((err, _req, res, _next) => {
+    if (err instanceof UpstreamValidationError) {
+      res.status(err.statusCode || 400).json({ error: err.message });
+      return;
+    }
+    if (err?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON payload' });
+      return;
+    }
+    if (err?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Payload too large (max 64kb)' });
+      return;
+    }
+    const statusCode = Number.isInteger(err?.statusCode) && err.statusCode >= 400 && err.statusCode < 600
+      ? err.statusCode
+      : 500;
+    if (statusCode >= 500) {
+      console.error('[server] error:', err?.message || err);
+    }
+    res.status(statusCode).json({
+      error: statusCode >= 500 ? 'Internal server error' : (err?.message || 'Request failed'),
+    });
+  });
+
+  return { app, cache, upstream, leecher, config };
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  return path.resolve(process.argv[1]) === path.resolve(__filename);
+}
+
+if (isMainModule()) {
+  const { app, leecher, config } = createApp();
+  const server = app.listen(config.port, config.host, () => {
+    const capGb = (config.cacheCapBytes / (1024 ** 3)).toFixed(2);
+    console.log(
+      `Freakymagnets listening on http://${config.host}:${config.port} ` +
+      `(cache: ${config.cacheDir}, cap: ${capGb} GiB, auth: ${config.accessToken ? 'enabled' : 'disabled'})`,
+    );
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[server] received ${signal}, shutting down gracefully...`);
+    server.close();
+    try {
+      await leecher.shutdown();
+    } catch (err) {
+      console.error('[server] shutdown error:', err?.message || err);
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}

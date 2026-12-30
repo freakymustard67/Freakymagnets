@@ -1,0 +1,18 @@
+{
+  "name": "freakymagnets",
+  "version": "1.0.0",
+  "description": "Self-hosted torrent-to-direct-HTTP leeching & streaming server with Cinemeta/Torrentio/Comet discovery and LRU disk cache.",
+  "type": "module",
+  "main": "server/index.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "webtorrent": "^2.6.0"
+  }
+}
