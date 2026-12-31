@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { detectDiskStats, computeCacheCap } from './config.js';
+import { detectDiskStats, computeCacheCap, measureAllocatedDirBytes } from './config.js';
 import { isValidJobId } from './torrent-parser.js';
 
 const META_FILENAME = 'cache-meta.json';
@@ -305,7 +305,7 @@ export class DiskCacheManager {
   }
 
   getUsedBytes() {
-    return calculateDirBytes(this.cacheDir, { ignoreMeta: true });
+    return measureAllocatedDirBytes(this.cacheDir, { ignoreMeta: true });
   }
 
   getDiskStats() {
@@ -313,6 +313,7 @@ export class DiskCacheManager {
     const computed = computeCacheCap({
       freeDiskBytes: disk.freeDiskBytes,
       totalDiskBytes: disk.totalDiskBytes,
+      existingCacheBytes: this.getUsedBytes(),
       envCapBytes: this.envCapBytes,
       envCapGb: this.envCapGb,
       force: this.forceCap,

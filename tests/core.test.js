@@ -67,6 +67,26 @@ describe('config.computeCacheCap', () => {
     assert.equal(forced.clamped, false);
     assert.equal(forced.capBytes, 40 * GiB);
   });
+
+  it('adds existingCacheBytes back when computing cap on restart', () => {
+    const restarted = computeCacheCap({
+      freeDiskBytes: 28 * GiB,
+      totalDiskBytes: 64 * GiB,
+      existingCacheBytes: 32 * GiB,
+    });
+    assert.equal(restarted.capBytes, 48 * GiB);
+    assert.equal(restarted.freeDiskBytes, 28 * GiB);
+
+    const clampedOnRestart = computeCacheCap({
+      freeDiskBytes: 10 * GiB,
+      totalDiskBytes: 64 * GiB,
+      existingCacheBytes: 30 * GiB,
+      envCapGb: 40,
+      force: false,
+    });
+    assert.equal(clampedOnRestart.clamped, true);
+    assert.equal(clampedOnRestart.capBytes, 36 * GiB);
+  });
 });
 
 describe('torrent-parser', () => {

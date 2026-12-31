@@ -90,24 +90,70 @@ export function detectDiskStats(dirPath) {
 }
 
 /**
+ * Measure actual allocated bytes inside `dirPath` (ignores symlinks,
+ * `cache-meta.json`, and `*.tmp` files). Clamps `stat.blocks * 512` to `<= stat.size`
+ * so sparse pre-allocated torrent files are never overcounted.
+ */
+export function measureAllocatedDirBytes(dirPath, { ignoreMeta = true } = {}) {
+  let total = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  for (const dirent of entries) {
+    if (dirent.isSymbolicLink()) continue;
+    const name = dirent.name;
+    if (ignoreMeta && (name === 'cache-meta.json' || name.endsWith('.tmp'))) {
+      continue;
+    }
+    const fullPath = path.join(dirPath, name);
+    if (dirent.isDirectory()) {
+      total += measureAllocatedDirBytes(fullPath, { ignoreMeta: false });
+    } else if (dirent.isFile()) {
+      try {
+        const st = fs.statSync(fullPath);
+        if (Number.isFinite(st.blocks) && st.blocks >= 0 && st.size > 0) {
+          total += st.blocks > 0 ? Math.min(st.size, st.blocks * 512) : 0;
+        } else {
+          total += st.size;
+        }
+      } catch {
+        // file may have been removed concurrently
+      }
+    }
+  }
+  return total;
+}
+
+/**
  * Pure cache cap computation helper.
- * Auto formula: min(50 GiB, max(2 GiB, freeDiskBytes - 12 GiB)).
- * Explicit override is clamped to <= max(2 GiB, freeDiskBytes - 4 GiB) unless force=true.
+ * Adds `existingCacheBytes` back to `freeDiskBytes` so restarting with an already
+ * populated cache does NOT shrink the cap and immediately evict existing downloads.
+ * Auto formula: min(50 GiB, max(2 GiB, (freeDiskBytes + existingCacheBytes) - 12 GiB)).
+ * Explicit override is clamped to <= max(2 GiB, effectiveFree - 4 GiB) unless force=true.
  */
 export function computeCacheCap({
   freeDiskBytes,
   totalDiskBytes,
+  existingCacheBytes = 0,
   envCapBytes,
   envCapGb,
   force = false,
   envMinFreeBytes,
 }) {
   const safeFree = Number.isFinite(freeDiskBytes) && freeDiskBytes >= 0 ? Math.floor(freeDiskBytes) : 0;
+  const safeExisting = Number.isFinite(existingCacheBytes) && existingCacheBytes >= 0
+    ? Math.floor(existingCacheBytes)
+    : 0;
+  const effectiveFree = safeFree + safeExisting;
   const safeTotal = Number.isFinite(totalDiskBytes) && totalDiskBytes >= 0 ? Math.floor(totalDiskBytes) : 0;
 
   const autoCapBytes = Math.min(
     MAX_AUTO_CAP_BYTES,
-    Math.max(MIN_CAP_BYTES, safeFree - AUTO_HEADROOM_BYTES),
+    Math.max(MIN_CAP_BYTES, effectiveFree - AUTO_HEADROOM_BYTES),
   );
 
   let targetCapBytes = autoCapBytes;
@@ -131,7 +177,7 @@ export function computeCacheCap({
   let clamped = false;
 
   if (isExplicit && !force) {
-    const maxSafeBytes = Math.max(MIN_CAP_BYTES, safeFree - HARD_HEADROOM_BYTES);
+    const maxSafeBytes = Math.max(MIN_CAP_BYTES, effectiveFree - HARD_HEADROOM_BYTES);
     if (capBytes > maxSafeBytes) {
       capBytes = maxSafeBytes;
       clamped = true;
@@ -183,11 +229,13 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
 
   const cacheDir = path.resolve(process.cwd(), env.CACHE_DIR || './data/cache');
   const disk = detectDiskStats(cacheDir);
+  const existingCacheBytes = measureAllocatedDirBytes(cacheDir, { ignoreMeta: true });
   const forceCap = env.CACHE_CAP_FORCE === '1' || String(env.CACHE_CAP_FORCE || '').toLowerCase() === 'true';
 
   const capInfo = computeCacheCap({
     freeDiskBytes: disk.freeDiskBytes,
     totalDiskBytes: disk.totalDiskBytes,
+    existingCacheBytes,
     envCapBytes: env.CACHE_CAP_BYTES,
     envCapGb: env.CACHE_CAP_GB,
     force: forceCap,
