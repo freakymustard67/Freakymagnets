@@ -578,4 +578,117 @@ describe('Stremio addon mode + direct URL intake', () => {
       await ctx.close();
     }
   });
+
+  it('persists direct downloads across restart and fails cleanly on upstream errors', async () => {
+    const tmpDir = makeTempDir('fm-direct-restart-');
+    const payload = Buffer.from('RESTART-PERSISTED-DIRECT-BYTES');
+    const fileUrl = 'https://cdn.hdhub.test/files/dune-1080p.mkv';
+    const missingUrl = 'https://cdn.example.com/missing.mkv';
+    const directFetch = async (url) => {
+      if (String(url) === fileUrl) {
+        return new Response(payload, {
+          status: 200,
+          headers: { 'Content-Type': 'video/x-matroska', 'Content-Length': String(payload.length) },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    const makeConfig = () => ({
+      port: 0,
+      host: '127.0.0.1',
+      publicBaseUrl: '',
+      accessToken: '',
+      allowedHosts: [],
+      cacheDir: tmpDir,
+      cacheCapBytes: 10 * 1024 * 1024,
+      targetCapBytes: 10 * 1024 * 1024,
+      minFreeDiskBytes: 0,
+      cacheCapExplicit: false,
+      cacheCapForced: false,
+      cinemetaBaseUrl: 'https://cinemeta.test',
+      torrentioBaseUrl: 'https://torrentio.test',
+      torrentioConfig: '',
+      cometBaseUrl: 'https://comet.test',
+      hdhubBaseUrl: HDHUB_BASE,
+      desiflixBaseUrl: DESIFLIX_BASE,
+      maxConns: 20,
+      downloadLimit: -1,
+      uploadLimit: -1,
+      metadataTimeoutMs: 10_000,
+      stallTimeoutMs: 120_000,
+      maxConcurrentJobs: 20,
+      maxJobBytes: 0,
+      trackerAllowlist: [],
+      maxSseClients: 8,
+      sseIntervalMs: 1500,
+      rateLimitLeechPerMin: 100,
+      rateLimitApiPerMin: 1000,
+      rateLimitDlPerMin: 1000,
+      rateLimitSsePerMin: 100,
+      rateLimitHealthPerMin: 1000,
+      maxConcurrentStreams: 16,
+      maxStreamsPerIp: 4,
+      streamIdleTimeoutMs: 120_000,
+    });
+    const directId = directJobIdFor(fileUrl);
+    try {
+      const first = createApp({
+        config: makeConfig(),
+        publicDir: path.join(tmpDir, 'no-public'),
+        fetchImpl: directFetch,
+        maintenanceIntervalMs: 0,
+      });
+      try {
+        const { job } = await first.leecher.startDirectJob({ url: fileUrl, title: 'Dune' }, '');
+        assert.equal(job.id, directId);
+        const waited = await first.leecher.waitForJob(directId, { timeoutMs: 3000 });
+        assert.equal(waited.status, 'ready');
+
+        // Upstream failure -> error job, no leftover .part file, no ready entry
+        const missingId = directJobIdFor(missingUrl);
+        await first.leecher.startDirectJob({ url: missingUrl }, '');
+        const failed = await first.leecher.waitForJob(missingId, { timeoutMs: 3000 });
+        assert.equal(failed.status, 'error');
+        assert.ok(failed.error.includes('HTTP 404'));
+        const failedDir = first.cache.resolveEntryDir(missingId);
+        assert.deepEqual(fs.readdirSync(failedDir), [], 'partial download file is cleaned up');
+        assert.equal(first.cache.getEntry(missingId).status, 'error');
+      } finally {
+        await first.leecher.shutdown();
+      }
+
+      // Restart against the same cache dir: direct entry restores as a ready job
+      const second = createApp({
+        config: makeConfig(),
+        publicDir: path.join(tmpDir, 'no-public'),
+        fetchImpl: directFetch,
+        maintenanceIntervalMs: 0,
+      });
+      try {
+        const restored = second.leecher.getJob(directId);
+        assert.ok(restored, 'direct job restored after restart');
+        assert.equal(restored.kind, 'direct');
+        assert.equal(restored.status, 'ready');
+        assert.equal(restored.totalBytes, payload.length);
+        const entry = second.cache.getEntry(directId);
+        assert.equal(entry.kind, 'direct');
+        assert.equal(entry.sourceUrl, fileUrl);
+
+        const server = http.createServer(second.app);
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const base = `http://127.0.0.1:${server.address().port}`;
+        try {
+          const dl = await fetch(`${base}/dl/${directId}/Dune.mkv`);
+          assert.equal(dl.status, 200);
+          assert.equal(await dl.text(), payload.toString());
+        } finally {
+          server.close();
+        }
+      } finally {
+        await second.leecher.shutdown();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
