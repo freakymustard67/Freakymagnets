@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { detectDiskStats, computeCacheCap, measureAllocatedDirBytes } from './config.js';
-import { isDirectJobId, isValidInfoHash, isValidJobId, normalizeInfoHash } from './torrent-parser.js';
+import { isDirectJobId, isHlsJobId, isValidInfoHash, isValidJobId, normalizeInfoHash } from './torrent-parser.js';
 
 const META_FILENAME = 'cache-meta.json';
 const MAINTENANCE_INTERVAL_MS = 30_000;
@@ -129,13 +129,15 @@ export class DiskCacheManager {
       const id = dirent.name;
       if (!isValidJobId(id) || this.entries.has(id)) continue;
       const direct = isDirectJobId(id);
-      const suffix = direct ? '' : id.slice(41);
+      const hls = isHlsJobId(id);
+      const nonTorrent = direct || hls;
+      const suffix = nonTorrent ? '' : id.slice(41);
       const fileIdx = suffix === 'auto' ? null : Number(suffix);
       this.entries.set(id, {
         id,
-        kind: direct ? 'direct' : 'torrent',
+        kind: hls ? 'hls' : (direct ? 'direct' : 'torrent'),
         sourceUrl: '',
-        infoHash: direct ? '' : id.slice(0, 40),
+        infoHash: nonTorrent ? '' : id.slice(0, 40),
         fileIdx: Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null,
         dirName: id,
         relativeFilePath: null,
@@ -181,9 +183,11 @@ export class DiskCacheManager {
     for (const item of parsed.entries) {
       if (!item || !isValidJobId(item.id)) continue;
 
-      const direct = item.kind === 'direct' || isDirectJobId(item.id);
+      const hls = item.kind === 'hls' || isHlsJobId(item.id);
+      const direct = !hls && (item.kind === 'direct' || isDirectJobId(item.id));
+      const nonTorrent = hls || direct;
       let infoHash = '';
-      if (!direct) {
+      if (!nonTorrent) {
         if (item.infoHash !== undefined && item.infoHash !== null && item.infoHash !== '') {
           try {
             infoHash = normalizeInfoHash(item.infoHash);
@@ -205,10 +209,10 @@ export class DiskCacheManager {
       const dirName = item.dirName && item.dirName === item.id ? item.dirName : item.id;
       this.entries.set(item.id, {
         id: item.id,
-        kind: direct ? 'direct' : 'torrent',
-        sourceUrl: direct && typeof item.sourceUrl === 'string' ? item.sourceUrl : '',
+        kind: hls ? 'hls' : (direct ? 'direct' : 'torrent'),
+        sourceUrl: nonTorrent && typeof item.sourceUrl === 'string' ? item.sourceUrl : '',
         infoHash,
-        fileIdx: direct ? null : (item.fileIdx ?? null),
+        fileIdx: nonTorrent ? null : (item.fileIdx ?? null),
         dirName,
         relativeFilePath: typeof item.relativeFilePath === 'string' ? item.relativeFilePath : null,
         filename: item.filename || '',
@@ -347,7 +351,7 @@ export class DiskCacheManager {
 
     const entry = {
       id: data.id,
-      kind: data.kind ?? existing?.kind ?? (isDirectJobId(data.id) ? 'direct' : 'torrent'),
+      kind: data.kind ?? existing?.kind ?? (isHlsJobId(data.id) ? 'hls' : (isDirectJobId(data.id) ? 'direct' : 'torrent')),
       sourceUrl: data.sourceUrl ?? existing?.sourceUrl ?? '',
       infoHash: data.infoHash ?? existing?.infoHash ?? '',
       fileIdx: data.fileIdx !== undefined ? data.fileIdx : (existing?.fileIdx ?? null),

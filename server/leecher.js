@@ -4,7 +4,9 @@ import {
   buildMagnet,
   directJobIdFor,
   formatBytes,
+  hlsJobIdFor,
   isDirectJobId,
+  isHlsJobId,
   isSafeHttpUrl,
   isValidInfoHash,
   isValidJobId,
@@ -18,6 +20,7 @@ import {
   safeFilename,
 } from './torrent-parser.js';
 import { isPathInside } from './cache.js';
+import { downloadHlsStream } from './hls-downloader.js';
 
 function parseByteRange(rangeHeader, totalSize) {
   if (!rangeHeader || totalSize <= 0) return { ok: true, range: null };
@@ -78,6 +81,7 @@ export class LeecherManager {
     streamIdleTimeoutMs = 120_000,
     webTorrentFactory = null,
     fetchImpl = globalThis.fetch,
+    ffmpegPath = '',
   }) {
     this.cache = cache;
     this.maxConns = maxConns;
@@ -93,6 +97,7 @@ export class LeecherManager {
     this.streamIdleTimeoutMs = streamIdleTimeoutMs;
     this.webTorrentFactory = webTorrentFactory;
     this.fetchImpl = fetchImpl;
+    this.ffmpegPath = ffmpegPath;
 
     this.clients = new Set();
     this.jobs = new Map();
@@ -158,7 +163,8 @@ export class LeecherManager {
   init() {
     let changed = false;
     for (const entry of this.cache.listEntries()) {
-      const direct = entry.kind === 'direct' || isDirectJobId(entry.id);
+      const hls = entry.kind === 'hls' || isHlsJobId(entry.id);
+      const direct = hls || entry.kind === 'direct' || isDirectJobId(entry.id);
       let magnet = '';
       if (!direct) {
         if (!isValidInfoHash(entry.infoHash)) {
@@ -338,7 +344,7 @@ export class LeecherManager {
       id: job.id,
       kind: job.kind || 'torrent',
       infoHash: job.infoHash || null,
-      sourceUrl: job.kind === 'direct' ? (job.sourceUrl || '') : undefined,
+      sourceUrl: (job.kind === 'direct' || job.kind === 'hls') ? (job.sourceUrl || '') : undefined,
       fileIdx: job.fileIdx,
       title: job.title,
       filename: safeName,
@@ -1349,6 +1355,278 @@ export class LeecherManager {
       this.cache.refreshUsedBytes();
     } finally {
       clearIdle();
+      job.abortController = null;
+    }
+  }
+
+  /**
+   * Start (or reuse) an HLS stream download job. Remuxes video + audio into a
+   * playable MP4 via ffmpeg when available (or concatenates muxed TS segments
+   * directly when ffmpeg is absent), storing the result in cache for /dl.
+   */
+  async startHlsJob(input = {}, baseUrl = '') {
+    const rawUrl = String(input.url || input.sourceUrl || '').trim();
+    if (!rawUrl) {
+      throw httpError(400, 'url is required');
+    }
+    if (!isSafeHttpUrl(rawUrl)) {
+      throw httpError(400, 'Invalid URL: expected a public http(s) HLS playlist URL');
+    }
+
+    const id = hlsJobIdFor(rawUrl);
+    const now = Date.now();
+
+    const existing = this.jobs.get(id);
+    if (existing) {
+      existing.lastAccessedAt = now;
+      if (input.title && !existing.title) existing.title = String(input.title);
+      this.cache.touch(id);
+
+      if (existing.status === 'ready') {
+        const diskPath = this.cache.resolveEntryFile(id);
+        if (diskPath && fs.existsSync(diskPath)) {
+          return { job: this._serializeJob(existing, baseUrl), reused: true };
+        }
+        this.jobs.delete(id);
+      } else if (existing.status === 'resolving' || existing.status === 'downloading') {
+        return { job: this._serializeJob(existing, baseUrl), reused: true };
+      } else if (existing.status === 'error') {
+        this._clearTimers(existing);
+        this.jobs.delete(id);
+        this._notifyJobWaiters(existing);
+      }
+    }
+
+    const cachedEntry = this.cache.getEntry(id);
+    if (cachedEntry && cachedEntry.status === 'ready') {
+      const diskPath = this.cache.resolveEntryFile(cachedEntry);
+      if (diskPath && fs.existsSync(diskPath)) {
+        const size = fs.statSync(diskPath).size;
+        const restored = this._restoredJob(
+          { ...cachedEntry, kind: 'hls', sourceUrl: cachedEntry.sourceUrl || rawUrl },
+          '',
+          {
+            title: cachedEntry.title || input.title || cachedEntry.filename || id,
+            filename: cachedEntry.filename || path.basename(diskPath),
+            downloadedBytes: size,
+            totalBytes: size,
+            lastAccessedAt: now,
+          },
+        );
+        this.jobs.set(id, restored);
+        this.cache.touch(id);
+        return { job: this._serializeJob(restored, baseUrl), reused: true };
+      }
+    }
+
+    if (this.closing) {
+      throw httpError(503, 'Server is shutting down');
+    }
+
+    if (this.maxConcurrentJobs > 0 && this._activeJobCount() >= this.maxConcurrentJobs) {
+      throw httpError(
+        429,
+        `Too many concurrent downloads (max ${this.maxConcurrentJobs}). Wait for an active download to finish.`,
+      );
+    }
+
+    this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
+    this.cache.removeEntry(id);
+    const entryDir = this.cache.ensureEntryDir(id);
+
+    const rawBaseName = String(input.filename || input.title || `hls-${id.slice(2, 10)}`).trim();
+    const stem = rawBaseName.replace(/\.(m3u8|css|png|html|jpg|js)$/i, '') || `hls-${id.slice(2, 10)}`;
+    const initialFilename = safeFilename(/\.(mp4|mkv|ts)$/i.test(stem) ? stem : `${stem}.mp4`, `hls-${id.slice(2, 10)}.mp4`);
+
+    const headers = {};
+    if (input.headers && typeof input.headers === 'object') {
+      if (typeof input.headers.Referer === 'string') headers.Referer = input.headers.Referer;
+      if (typeof input.headers.Origin === 'string') headers.Origin = input.headers.Origin;
+      if (typeof input.headers.referer === 'string' && !headers.Referer) headers.Referer = input.headers.referer;
+      if (typeof input.headers.origin === 'string' && !headers.Origin) headers.Origin = input.headers.origin;
+    }
+    if (!headers.Referer && typeof input.referer === 'string' && input.referer) {
+      headers.Referer = input.referer;
+    }
+    if (!headers.Origin && typeof input.origin === 'string' && input.origin) {
+      headers.Origin = input.origin;
+    }
+
+    const job = {
+      id,
+      kind: 'hls',
+      sourceUrl: rawUrl,
+      headers,
+      infoHash: null,
+      fileIdx: null,
+      magnet: '',
+      title: String(input.title || stem),
+      filename: initialFilename,
+      relativeFilePath: initialFilename,
+      type: String(input.type || ''),
+      imdbId: String(input.imdbId || ''),
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      poster: String(input.poster || ''),
+      status: 'downloading',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      downloadSpeed: 0,
+      uploadSpeed: 0,
+      peers: 0,
+      etaSeconds: null,
+      error: null,
+      createdAt: now,
+      lastAccessedAt: now,
+      torrent: null,
+      targetFile: null,
+      metadataTimer: null,
+      progressTimer: null,
+      pendingDestroy: false,
+      finalized: false,
+      client: null,
+      lastProgressAt: now,
+      lastDownloadedBytes: 0,
+      abortController: new AbortController(),
+      waiters: new Set(),
+    };
+
+    this.jobs.set(id, job);
+    this.cache.upsertEntry({
+      id,
+      kind: 'hls',
+      sourceUrl: rawUrl,
+      infoHash: '',
+      fileIdx: null,
+      relativeFilePath: initialFilename,
+      filename: initialFilename,
+      title: job.title,
+      poster: job.poster,
+      type: job.type,
+      imdbId: job.imdbId,
+      season: job.season,
+      episode: job.episode,
+      sizeBytes: 0,
+      status: 'downloading',
+      error: null,
+      createdAt: now,
+      lastAccessedAt: now,
+    });
+
+    job.downloadPromise = this._downloadHls(job, entryDir).catch((err) => {
+      if (!job.finalized && job.status !== 'ready') {
+        this._failJob(job, err?.message || 'HLS download failed');
+      }
+    });
+
+    return { job: this._serializeJob(job, baseUrl), reused: false };
+  }
+
+  async _downloadHls(job, entryDir) {
+    const controller = job.abortController;
+    const partPath = path.join(entryDir, `${job.id}.part`);
+    const maxAllowedBytes = (() => {
+      const caps = [];
+      if (this.maxJobBytes > 0) caps.push(this.maxJobBytes);
+      if (this.cache.capBytes > 0) caps.push(this.cache.capBytes);
+      return caps.length > 0 ? Math.min(...caps) : 0;
+    })();
+    let lastCacheUpdate = 0;
+
+    try {
+      const result = await downloadHlsStream({
+        sourceUrl: job.sourceUrl,
+        headers: job.headers,
+        partPath,
+        signal: controller.signal,
+        fetchImpl: this.fetchImpl,
+        ffmpegPath: this.ffmpegPath,
+        maxBytes: maxAllowedBytes,
+        onProgress: ({ progress, downloadedBytes, totalBytes, downloadSpeed, etaSeconds }) => {
+          job.progress = progress;
+          job.downloadedBytes = downloadedBytes;
+          if (totalBytes > 0) job.totalBytes = totalBytes;
+          job.downloadSpeed = downloadSpeed;
+          job.etaSeconds = etaSeconds;
+          job.lastProgressAt = Date.now();
+          const now = Date.now();
+          if (now - lastCacheUpdate >= Math.max(250, this.progressIntervalMs)) {
+            lastCacheUpdate = now;
+            this.cache.upsertEntry({
+              id: job.id,
+              sizeBytes: downloadedBytes,
+              status: 'downloading',
+              lastAccessedAt: job.lastAccessedAt,
+            });
+          }
+        },
+      });
+
+      if (this.closing || !this.jobs.has(job.id)) {
+        throw new Error('Download cancelled');
+      }
+
+      const ext = result.extension || '.mp4';
+      const baseStem = job.filename.replace(/\.(mp4|mkv|ts|m3u8)$/i, '') || `hls-${job.id.slice(2, 10)}`;
+      const finalFilename = safeFilename(`${baseStem}${ext}`, `hls-${job.id.slice(2, 10)}${ext}`);
+      const finalPath = path.join(entryDir, finalFilename);
+      fs.renameSync(partPath, finalPath);
+
+      let finalSize = result.bytes;
+      try {
+        finalSize = fs.statSync(finalPath).size;
+      } catch {
+        // keep reported byte count
+      }
+
+      job.filename = finalFilename;
+      job.relativeFilePath = finalFilename;
+      job.status = 'ready';
+      job.progress = 1;
+      job.downloadedBytes = finalSize;
+      job.totalBytes = finalSize;
+      job.downloadSpeed = 0;
+      job.etaSeconds = 0;
+      job.error = null;
+      job.lastAccessedAt = Date.now();
+      job.finalized = true;
+
+      this.cache.upsertEntry({
+        id: job.id,
+        kind: 'hls',
+        sourceUrl: job.sourceUrl,
+        infoHash: '',
+        fileIdx: null,
+        relativeFilePath: finalFilename,
+        filename: finalFilename,
+        title: job.title,
+        poster: job.poster,
+        type: job.type,
+        imdbId: job.imdbId,
+        season: job.season,
+        episode: job.episode,
+        sizeBytes: finalSize,
+        status: 'ready',
+        error: null,
+        lastAccessedAt: job.lastAccessedAt,
+      });
+      this.cache.refreshUsedBytes();
+      this.cache.saveSync();
+      this._notifyJobWaiters(job);
+    } catch (err) {
+      try {
+        fs.rmSync(partPath, { force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+      if (this.closing || !this.jobs.has(job.id)) {
+        this._notifyJobWaiters(job);
+        return;
+      }
+      this._failJob(job, err?.message || 'HLS download failed');
+      this.cache.refreshUsedBytes();
+    } finally {
       job.abortController = null;
     }
   }

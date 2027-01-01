@@ -21,7 +21,7 @@ export const DEFAULT_TRACKERS = Object.freeze([
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const HEX_HASH_RE = /^[a-fA-F0-9]{40}$/;
 const BASE32_HASH_RE = /^[A-Za-z2-7]{32}$/;
-const JOB_ID_RE = /^(?:[a-f0-9]{40}-(?:auto|\d+)|d-[a-f0-9]{40})$/;
+const JOB_ID_RE = /^(?:[a-f0-9]{40}-(?:auto|\d+)|[dh]-[a-f0-9]{40})$/;
 
 const MIME_MAP = Object.freeze({
   '.mp4': 'video/mp4',
@@ -252,6 +252,18 @@ export function directJobIdFor(url) {
 
 export function isDirectJobId(id) {
   return typeof id === 'string' && id.startsWith('d-') && isValidJobId(id);
+}
+
+/**
+ * Deterministic job ID for an HLS stream URL.
+ */
+export function hlsJobIdFor(url) {
+  const digest = crypto.createHash('sha1').update(`hls:${String(url || '')}`).digest('hex');
+  return `h-${digest}`;
+}
+
+export function isHlsJobId(id) {
+  return typeof id === 'string' && id.startsWith('h-') && isValidJobId(id);
 }
 
 /**

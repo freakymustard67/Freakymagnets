@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { isSafeHttpUrl, safeFilename, streamSourceTier } from './torrent-parser.js';
+import { hlsJobIdFor, isSafeHttpUrl, safeFilename, streamSourceTier } from './torrent-parser.js';
 
 export const DEFAULT_HDPLAY4U_BASE_URL = 'https://hdplay4u.net';
 export const DEFAULT_HDPLAY4U_SALT = 'f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926';
@@ -313,11 +313,6 @@ function extractLanguages(list) {
   return names;
 }
 
-function hdplayJobIdFor(sourceUrl) {
-  const hash = crypto.createHash('sha1').update(`hls:${sourceUrl}`).digest('hex');
-  return `h-${hash}`;
-}
-
 function buildStreamObject({
   sourceUrl,
   meta,
@@ -362,7 +357,7 @@ function buildStreamObject({
     sourceUrl,
     headers: { Referer: referer, Origin: origin },
     fallbackOrigins,
-    jobId: hdplayJobIdFor(sourceUrl),
+    jobId: hlsJobIdFor(sourceUrl),
     magnet: '',
     quality,
     hdr: '',

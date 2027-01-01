@@ -389,8 +389,7 @@ function jobStreamKey(infoHash, fileIdx) {
 }
 
 function findJobForStream(stream) {
-  if (stream.kind === 'hls') return null;
-  if (stream.kind === 'direct' && stream.jobId) {
+  if ((stream.kind === 'hls' || stream.kind === 'direct') && stream.jobId) {
     return state.jobs.find((j) => j.id === stream.jobId) || null;
   }
   const key = jobStreamKey(stream.infoHash, stream.fileIdx);
@@ -1549,19 +1548,52 @@ function getStreamCardState(stream, origIdx) {
       typeof el.playerVideo?.canPlayType === 'function' &&
       el.playerVideo.canPlayType('application/vnd.apple.mpegurl'),
     );
-    const playBtnHtml = canNativeHls
-      ? `<button type="button" class="btn btn-ready btn-sm" data-stream-play-hls="${origIdx}">Play HLS</button>`
+    const playHlsBtnHtml = canNativeHls
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-stream-play-hls="${origIdx}">Play HLS</button>`
       : '';
+    if (job && job.status === 'ready') {
+      kind = 'ready';
+      statusText = '● Ready in cache';
+      statusClass = 'is-ready';
+      actionsHtml = `
+        <button type="button" class="btn btn-ready btn-sm" data-stream-play="${esc(job.id)}">Play</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-stream-copy-link="${esc(job.id)}">Copy Link</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-hls="${origIdx}">HLS</button>
+      `;
+      actionsSig = `hls-ready|${job.id}|${origIdx}`;
+    } else if (job && (job.status === 'downloading' || job.status === 'resolving')) {
+      kind = 'active';
+      const pct = Math.round((Number(job.progress) || 0) * 100);
+      statusText = job.status === 'resolving' ? '● Preparing HLS download…' : `● Downloading ${pct}%`;
+      statusClass = 'is-active';
+      actionsHtml = `
+        <button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-hls="${origIdx}">Copy HLS</button>
+      `;
+      actionsSig = `hls-active|${job.id}|${origIdx}`;
+    } else {
+      if (job && job.status === 'error') {
+        kind = 'error';
+        statusText = '● Previous download failed';
+        statusClass = 'is-error';
+      } else {
+        statusText = '● Instant HLS stream (or leech to box)';
+        statusClass = 'is-ready';
+      }
+      actionsHtml = `
+        <button type="button" class="btn btn-primary btn-sm" data-stream-leech="${origIdx}">Leech &amp; Get Link</button>
+        ${playHlsBtnHtml}
+        <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-hls="${origIdx}">Copy HLS</button>
+      `;
+      actionsSig = `hls-idle|${origIdx}|${canNativeHls ? 1 : 0}`;
+    }
     return {
-      cardStateClass: 'is-ready',
-      statusText: '● Instant HLS stream (proxy)',
-      statusClass: 'is-ready',
-      actionsHtml: `
-        ${playBtnHtml}
-        <button type="button" class="btn btn-primary btn-sm" data-stream-copy-hls="${origIdx}">Copy HLS Link</button>
-      `,
-      actionsSig: `hls|${origIdx}|${canNativeHls ? 1 : 0}`,
-      sig: `hls|${stream.jobId || origIdx}`,
+      cardStateClass: kind === 'ready' ? 'is-ready' : kind === 'active' ? 'is-active' : '',
+      statusText,
+      statusClass,
+      actionsHtml,
+      actionsSig,
+      sig: `hls|${kind}|${job ? job.id : ''}|${statusText}|${actionsSig}`,
     };
   }
 
@@ -1744,7 +1776,20 @@ async function startLeechFromStream(index, btnEl) {
   }
 
   try {
-    const payload = stream.kind === 'direct'
+    const payload = stream.kind === 'hls'
+      ? {
+        kind: 'hls',
+        url: stream.sourceUrl || stream.proxyUrl || stream.url,
+        headers: stream.headers || undefined,
+        title: meta?.name || stream.filename || stream.title || 'Untitled',
+        filename: stream.filename || undefined,
+        type: meta?.type || state.catalogType,
+        imdbId: meta?.id || undefined,
+        season: meta?.type === 'series' && ep ? ep.season : undefined,
+        episode: meta?.type === 'series' && ep ? ep.episode : undefined,
+        poster: meta?.poster || undefined,
+      }
+      : stream.kind === 'direct'
       ? {
         url: stream.url,
         title: meta?.name || stream.filename || stream.title || 'Untitled',

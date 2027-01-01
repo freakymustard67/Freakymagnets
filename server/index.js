@@ -218,6 +218,7 @@ export function createApp({
     streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? 120_000,
     webTorrentFactory,
     fetchImpl,
+    ffmpegPath: config.ffmpegPath || '',
   }).init();
 
   const sseHub = new SseHub({
@@ -376,15 +377,76 @@ export function createApp({
         res.status(400).json({ error: 'Request body must be a JSON object' });
         return;
       }
-      if (!body.magnet && !body.infoHash && !body.url) {
+      if (!body.magnet && !body.infoHash && !body.url && !body.hlsToken) {
         res.status(400).json({ error: 'Provide "magnet", "infoHash", or "url"' });
         return;
       }
 
       const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl, { allowedHosts: config.allowedHosts ?? [] });
-      const { job, reused } = body.url
-        ? await leecher.startDirectJob(body, baseUrl)
-        : await leecher.startJob(body, baseUrl);
+      let resolved;
+      if (body.hlsToken || body.kind === 'hls' || body.isHls) {
+        let hlsInput = { ...body };
+        let tokenToVerify = typeof body.hlsToken === 'string' ? body.hlsToken.trim() : '';
+        if (!tokenToVerify && typeof body.url === 'string') {
+          try {
+            const parsed = new URL(body.url, baseUrl);
+            if (parsed.pathname.startsWith('/hls/')) {
+              tokenToVerify = parsed.searchParams.get('t') || '';
+            }
+          } catch {
+            // fall through to URL validation
+          }
+        }
+        if (tokenToVerify) {
+          const verified = hlsSigner.verify(tokenToVerify);
+          if (!verified) {
+            res.status(400).json({ error: 'Invalid or expired HLS stream token' });
+            return;
+          }
+          hlsInput = {
+            ...hlsInput,
+            url: verified.url,
+            headers: {
+              ...(verified.referer ? { Referer: verified.referer } : {}),
+              ...(verified.origin ? { Origin: verified.origin } : {}),
+            },
+          };
+        }
+        resolved = await leecher.startHlsJob(hlsInput, baseUrl);
+      } else if (body.url) {
+        // Auto-detect our own signed /hls/master.m3u8?t=... URL or direct .m3u8 URL pasted into the modal
+        let signedEntry = null;
+        try {
+          const parsed = new URL(String(body.url).trim(), baseUrl);
+          if (parsed.pathname.startsWith('/hls/')) {
+            const tok = parsed.searchParams.get('t') || '';
+            signedEntry = hlsSigner.verify(tok);
+            if (!signedEntry) {
+              res.status(400).json({ error: 'Invalid or expired HLS stream token' });
+              return;
+            }
+          }
+        } catch {
+          // handled by startDirectJob
+        }
+        if (signedEntry) {
+          resolved = await leecher.startHlsJob({
+            ...body,
+            url: signedEntry.url,
+            headers: {
+              ...(signedEntry.referer ? { Referer: signedEntry.referer } : {}),
+              ...(signedEntry.origin ? { Origin: signedEntry.origin } : {}),
+            },
+          }, baseUrl);
+        } else if (/\.m3u8(?:$|[?#])/i.test(String(body.url).trim())) {
+          resolved = await leecher.startHlsJob(body, baseUrl);
+        } else {
+          resolved = await leecher.startDirectJob(body, baseUrl);
+        }
+      } else {
+        resolved = await leecher.startJob(body, baseUrl);
+      }
+      const { job, reused } = resolved;
       res.status(reused ? 200 : 202).json({ job, reused });
     } catch (err) {
       if (

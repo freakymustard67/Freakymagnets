@@ -328,6 +328,7 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
       return stripTrailingSlash(raw || DEFAULT_HDPLAY4U_BASE_URL);
     })(),
     hdplay4uSalt: String(env.HDPLAY4U_SALT || '').trim() || DEFAULT_HDPLAY4U_SALT,
+    ffmpegPath: String(env.FFMPEG_PATH || '').trim(),
     cinemetaBaseUrl: stripTrailingSlash(env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io'),
     stremioPlayWaitMs: Math.max(0, parseIntOrDefault(env.STREMIO_PLAY_WAIT_MS, 60000)),
 
