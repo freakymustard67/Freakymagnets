@@ -459,18 +459,6 @@ function parseQuality(text) {
   return 'Unknown';
 }
 
-function qualityRank(quality) {
-  switch (quality) {
-    case '4K': return 6;
-    case '1440p': return 5;
-    case '1080p': return 4;
-    case '720p': return 3;
-    case '480p': return 2;
-    case 'SD': return 1;
-    default: return 0;
-  }
-}
-
 function parseHdr(text) {
   const t = String(text || '');
   const tags = [];
@@ -490,6 +478,126 @@ function parseCodec(text) {
   if (/\bxvid\b/i.test(t)) return 'XviD';
   if (/\bremux\b/i.test(t)) return 'REMUX';
   return '';
+}
+
+/**
+ * Classify the release source ("tier") from a filename/title text.
+ * CAM/telesync recordings are deliberately detected early: many fake
+ * "2160p WEB-DL CAM" releases would otherwise be ranked as proper releases.
+ * Returns one of: remux | bluray | cam | web | hdtv | dvdrip | unknown.
+ */
+export function streamSourceTier(text) {
+  const t = String(text || '');
+  if (/\bremux\b/i.test(t)) return 'remux';
+  if (/\b(blu-?ray|bdrip|brrip|uhd-?bd)\b/i.test(t)) return 'bluray';
+  if (/\b(camrip|hdcam|hdts|telesync|telecine|cam|ts)\b/i.test(t)) return 'cam';
+  if (/\b(web-?dl|webrip|web)\b/i.test(t)) return 'web';
+  if (/\bhdtv\b/i.test(t)) return 'hdtv';
+  if (/\b(dvdrip|dvdscr|screener)\b/i.test(t)) return 'dvdrip';
+  return 'unknown';
+}
+
+function streamText(stream) {
+  if (!stream || typeof stream !== 'object') return String(stream || '');
+  return [
+    stream.filename,
+    stream.title,
+    stream.name,
+    stream.rawTitle,
+    stream.rawName,
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * Broad delivery category of a merged stream, across all providers:
+ * 'hls' (signed HLS proxy, instant), 'direct' (direct HTTP file, instant),
+ * or 'torrent' (needs leeching). Derived from kind/providerId so objects
+ * built by any provider (incl. older payloads) classify consistently.
+ */
+export function streamCategory(stream) {
+  if (!stream || typeof stream !== 'object') return 'torrent';
+  const providerId = String(stream.providerId || '').toLowerCase();
+  if (stream.kind === 'hls' || stream.isHls || stream.format === 'hls' || providerId === 'hdplay4u') {
+    return 'hls';
+  }
+  if (stream.kind === 'direct') return 'direct';
+  return 'torrent';
+}
+
+const TIER_SCORE = Object.freeze({
+  remux: 120,
+  bluray: 100,
+  web: 80,
+  hdtv: 10,
+  dvdrip: -40,
+  cam: -500,
+  unknown: 0,
+});
+
+const RESOLUTION_SCORE = Object.freeze({
+  '4K': 600,
+  '1440p': 500,
+  '1080p': 350,
+  '720p': 200,
+  '480p': 100,
+  SD: 40,
+});
+
+/**
+ * Composite ranking score for `sortStreams` (higher is better):
+ * resolution + source tier (CAM heavily demoted regardless of seeds/size,
+ * REMUX/BluRay/WEB-DL boosted) + HDR/codec + proper/repack + instant-play
+ * bonus (HLS/direct need no leech wait) + language fit, with seeders/size
+ * as capped bonuses so a high-seed CAM can never outrank a proper release.
+ */
+export function streamScore(stream) {
+  if (!stream || typeof stream !== 'object') return 0;
+  const text = streamText(stream);
+  const quality = RESOLUTION_SCORE[stream.quality] !== undefined
+    ? stream.quality
+    : parseQuality(text);
+  let score = RESOLUTION_SCORE[quality] || 0;
+
+  const tier = TIER_SCORE[stream.sourceTier] !== undefined && stream.sourceTier
+    ? String(stream.sourceTier).toLowerCase()
+    : streamSourceTier(text);
+  score += TIER_SCORE[tier] || 0;
+
+  const category = streamCategory(stream);
+  if (category === 'hls') score += 50;
+  else if (category === 'direct') score += 30;
+
+  const hdrText = `${stream.hdr || ''} ${text}`;
+  if (/\b(dv|dovi|dolby[\s._-]*vision)\b/i.test(hdrText)) score += 45;
+  else if (/\bhdr10\+/i.test(hdrText)) score += 35;
+  else if (/\bhdr10?\b|\bhdr\b/i.test(hdrText)) score += 25;
+  else if (/\bhlg\b/i.test(hdrText)) score += 15;
+
+  const codec = String(stream.codec || parseCodec(text) || '').toUpperCase();
+  if (codec === 'AV1') score += 15;
+  else if (codec === 'HEVC') score += 12;
+  else if (codec === 'REMUX') score += 10;
+  else if (codec === 'H.264') score += 5;
+
+  if (/\b(proper|repack|rerip)\b/i.test(text)) score += 20;
+  if (/\bimax\b/i.test(text)) score += 10;
+
+  const languages = (Array.isArray(stream.languages) ? stream.languages : [])
+    .map((l) => String(l).toLowerCase());
+  if (languages.length > 0) {
+    const hasEnglishFit = languages.some(
+      (l) => l.includes('english') || l.includes('multi') || l.includes('dual'),
+    );
+    score += hasEnglishFit ? 15 : -15;
+  }
+
+  const seeds = Math.max(0, Number(stream.seeders) || 0);
+  score += Math.min(140, Math.log10(seeds + 1) * 35);
+
+  const sizeBytes = Math.max(0, Number(stream.sizeBytes) || 0);
+  if (sizeBytes > 0) score += Math.min(25, Math.log10(sizeBytes / 1e9 + 1) * 12);
+
+  return score;
 }
 
 function parseSeeders(text) {
@@ -651,6 +759,8 @@ export function parseStreamEntry(raw, { defaultTitle = '', providerId = '', prov
 
   return {
     kind: infoHash ? 'torrent' : 'direct',
+    category: infoHash ? 'torrent' : 'direct',
+    sourceTier: streamSourceTier(`${combined}\n${filename}`),
     infoHash,
     fileIdx,
     url: directUrl || '',
@@ -675,12 +785,14 @@ export function parseStreamEntry(raw, { defaultTitle = '', providerId = '', prov
 }
 
 /**
- * Sort parsed streams: best quality -> highest seeders -> largest size.
+ * Sort parsed streams by composite score (see streamScore): resolution and
+ * source tier dominate, then HDR/codec/proper/instant-play bonuses, with
+ * seeders and size as capped bonuses/tie-breakers.
  */
 export function sortStreams(streams) {
   return [...streams].sort((a, b) => {
-    const qDiff = qualityRank(b.quality) - qualityRank(a.quality);
-    if (qDiff !== 0) return qDiff;
+    const scoreDiff = streamScore(b) - streamScore(a);
+    if (scoreDiff !== 0) return scoreDiff;
     const sDiff = (b.seeders || 0) - (a.seeders || 0);
     if (sDiff !== 0) return sDiff;
     return (b.sizeBytes || 0) - (a.sizeBytes || 0);

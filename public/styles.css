@@ -1883,11 +1883,15 @@ a {
 /* Streams Toolbar & Cards */
 .streams-controls {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
   margin-bottom: 14px;
+}
+
+.stream-source-pills {
+  margin-top: 8px;
 }
 
 .sort-select {
@@ -2009,6 +2013,30 @@ a {
   background: var(--rose-soft);
   border-color: rgba(244, 63, 94, 0.3);
   color: #fda4af;
+}
+
+.spill-cam {
+  background: var(--rose-soft);
+  border-color: rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+
+.spill-tier {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.34);
+  color: var(--amber-bright);
+}
+
+.spill-instant {
+  background: var(--green-soft);
+  border-color: rgba(34, 197, 94, 0.4);
+  color: #86efac;
+}
+
+.spill-source {
+  background: rgba(167, 139, 250, 0.16);
+  border-color: rgba(167, 139, 250, 0.38);
+  color: #c4b5fd;
 }
 
 .stream-filename {

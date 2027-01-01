@@ -14,6 +14,9 @@ import {
   isValidJobId,
   parseStreamEntry,
   sortStreams,
+  streamCategory,
+  streamScore,
+  streamSourceTier,
 } from '../server/torrent-parser.js';
 import { UpstreamClient } from '../server/upstream.js';
 import { createApp } from '../server/index.js';
@@ -213,6 +216,62 @@ describe('torrent-parser direct streams', () => {
     const sorted = sortStreams([torrent1080, direct4k]);
     assert.equal(sorted[0].quality, '4K');
     assert.equal(sorted[0].kind, 'direct');
+  });
+
+  it('classifies source tier and category across providers', () => {
+    const cam = parseStreamEntry({
+      infoHash: TORRENTIO_HASH,
+      title: 'Movie.2026.1080p.CAMRip.x264\n👤 3972 💾 5.13 GB ⚙️ ThePirateBay',
+      name: 'Torrentio\n1080p',
+    });
+    assert.equal(cam.sourceTier, 'cam');
+    assert.equal(cam.category, 'torrent');
+    assert.equal(streamSourceTier('Movie 2160p.V5.CAM.HYBRID.mkv'), 'cam');
+    assert.equal(streamSourceTier('Movie.2024.2160p.WEB-DL.DV.HDR10.HEVC'), 'web');
+    assert.equal(streamSourceTier('Movie.2024.1080p.BluRay.x264'), 'bluray');
+    assert.equal(streamSourceTier('Movie.2024.2160p.UHD.BluRay.REMUX.HEVC'), 'remux');
+    assert.equal(streamSourceTier('Movie.2024.720p.HDTV.x264'), 'hdtv');
+
+    const direct = parseStreamEntry({ url: 'https://cdn.example.com/movie.mp4', title: 'Movie 1080p WEB-DL' });
+    assert.equal(direct.category, 'direct');
+    assert.equal(direct.sourceTier, 'web');
+    assert.equal(streamCategory({ kind: 'hls', providerId: 'hdplay4u' }), 'hls');
+    assert.equal(streamCategory({ providerId: 'hdplay4u' }), 'hls');
+    assert.equal(streamCategory({ kind: 'direct' }), 'direct');
+    assert.equal(streamCategory({ infoHash: TORRENTIO_HASH }), 'torrent');
+  });
+
+  it('ranks proper WEB releases above high-seed CAM copies', () => {
+    const cam1080 = parseStreamEntry({
+      infoHash: 'a'.repeat(40),
+      title: 'Movie.2026.camrip.1080p.mp4\n👤 3972 💾 5.13 GB ⚙️ ThePirateBay',
+      name: 'Torrentio\n1080p',
+    });
+    const web4k = parseStreamEntry({
+      infoHash: 'b'.repeat(40),
+      title: 'Movie.2026.2160p.WEB-DL.DV.HDR10.HEVC\n👤 111 💾 9.55 GB ⚙️ EXT\n🇬🇧 🇪🇸',
+      name: 'Torrentio\n4k DV | HDR10',
+    });
+    const cam4k = parseStreamEntry({
+      infoHash: 'c'.repeat(40),
+      title: 'Movie.2026.2160p.V5.CAM.HYBRID.mkv\n👤 104 💾 9.36 GB ⚙️ EXT',
+      name: 'Torrentio\n4k',
+    });
+    const web720 = parseStreamEntry({
+      infoHash: 'd'.repeat(40),
+      title: 'Movie.2024.720p.WEB-DL.x264\n👤 50 💾 1.2 GB',
+      name: 'Torrentio\n720p',
+    });
+
+    assert.ok(streamScore(web4k) > streamScore(cam1080));
+    assert.ok(streamScore(web720) > streamScore(cam4k));
+    assert.ok(streamScore(web720) > streamScore(cam1080));
+
+    const sorted = sortStreams([cam1080, cam4k, web720, web4k]);
+    assert.equal(sorted[0], web4k);
+    assert.equal(sorted[1], web720);
+    assert.equal(sorted[2].sourceTier, 'cam');
+    assert.equal(sorted[3].sourceTier, 'cam');
   });
 });
 

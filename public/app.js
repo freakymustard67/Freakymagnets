@@ -91,6 +91,7 @@ const state = {
   streamsError: null,
   streamsRequestId: 0,
   streamFilter: 'All',
+  streamSourceFilter: 'all', // 'all' | 'instant' | 'torrent' | 'provider:<id>'
   streamSort: 'best',
   streamLimit: STREAM_PAGE_SIZE,
 
@@ -417,17 +418,128 @@ function normalizeHdr(stream) {
   return tags.join(' / ');
 }
 
-function qualityScore(stream) {
+function streamHaystack(stream) {
+  return `${stream.filename || ''} ${stream.title || ''} ${stream.name || ''} ${stream.rawTitle || ''} ${stream.rawName || ''}`;
+}
+
+// Mirror of server streamSourceTier(): CAM/telesync detected before WEB so
+// fake "2160p WEB-DL CAM" releases are never ranked as proper releases.
+function streamSourceTier(stream) {
+  const known = String(stream?.sourceTier || '').toLowerCase();
+  if (['remux', 'bluray', 'cam', 'web', 'hdtv', 'dvdrip'].includes(known)) return known;
+  const t = streamHaystack(stream || {});
+  if (/\bremux\b/i.test(t)) return 'remux';
+  if (/\b(blu-?ray|bdrip|brrip|uhd-?bd)\b/i.test(t)) return 'bluray';
+  if (/\b(camrip|hdcam|hdts|telesync|telecine|cam|ts)\b/i.test(t)) return 'cam';
+  if (/\b(web-?dl|webrip|web)\b/i.test(t)) return 'web';
+  if (/\bhdtv\b/i.test(t)) return 'hdtv';
+  if (/\b(dvdrip|dvdscr|screener)\b/i.test(t)) return 'dvdrip';
+  return 'unknown';
+}
+
+function streamCategory(stream) {
+  if (!stream) return 'torrent';
+  if (['hls', 'direct', 'torrent'].includes(stream.category)) return stream.category;
+  const providerId = String(stream.providerId || '').toLowerCase();
+  if (stream.kind === 'hls' || stream.isHls || stream.format === 'hls' || providerId === 'hdplay4u') return 'hls';
+  if (stream.kind === 'direct') return 'direct';
+  return 'torrent';
+}
+
+const STREAM_PROVIDER_LABELS = {
+  torrentio: 'Torrentio',
+  hdhub: 'HDHub',
+  hdplay4u: 'HDPlay4u',
+  desiflix: 'DesiFlix',
+  comet: 'Comet',
+};
+
+function streamProviderId(stream) {
+  const direct = String(stream?.providerId || '').toLowerCase().trim();
+  if (direct) return direct;
+  const hay = `${stream?.providerLabel || ''} ${stream?.provider || ''} ${stream?.name || ''}`.toLowerCase();
+  if (hay.includes('hdplay')) return 'hdplay4u';
+  if (hay.includes('hdhub') || hay.includes('hd hub')) return 'hdhub';
+  if (hay.includes('desiflix') || hay.includes('desi flix')) return 'desiflix';
+  if (hay.includes('comet')) return 'comet';
+  if (hay.includes('torrentio')) return 'torrentio';
+  return '';
+}
+
+// Category/provider chips for the current stream list: delivery category
+// (Instant Play = HLS/direct, Torrents) plus one chip per provider present.
+function getStreamSourceFilters() {
+  const counts = new Map();
+  let instant = 0;
+  let torrents = 0;
+  for (const stream of state.streams) {
+    if (streamCategory(stream) === 'torrent') torrents += 1;
+    else instant += 1;
+    const pid = streamProviderId(stream);
+    if (pid) counts.set(pid, (counts.get(pid) || 0) + 1);
+  }
+  const filters = [{ value: 'all', label: 'All Sources' }];
+  if (instant > 0) filters.push({ value: 'instant', label: `Instant Play (${instant})` });
+  if (torrents > 0) filters.push({ value: 'torrent', label: `Torrents (${torrents})` });
+  const knownOrder = ['torrentio', 'hdhub', 'hdplay4u', 'desiflix', 'comet'];
+  const ids = [...counts.keys()].sort((a, b) => {
+    const ai = knownOrder.indexOf(a);
+    const bi = knownOrder.indexOf(b);
+    if (ai !== -1 || bi !== -1) return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    return a.localeCompare(b);
+  });
+  for (const id of ids) {
+    filters.push({ value: `provider:${id}`, label: `${STREAM_PROVIDER_LABELS[id] || id} (${counts.get(id)})` });
+  }
+  return filters;
+}
+
+// Mirror of server streamScore(): resolution + source tier (CAM heavily
+// demoted) + HDR/codec/proper + instant-play bonus + language fit, with
+// seeders/size as capped bonuses so high-seed CAMs rank last.
+function streamScore(stream) {
+  const resScores = { '4K': 600, '1440p': 500, '1080p': 350, '720p': 200, '480p': 100, SD: 40, unknown: 0 };
   const res = normalizeResolution(stream);
-  let score = 100;
-  if (res === '4K') score = 400;
-  else if (res === '1080p') score = 300;
-  else if (res === '720p') score = 200;
-  else if (res === '480p') score = 120;
-  if (normalizeHdr(stream)) score += 35;
+  let score = resScores[res] ?? resScores[String(stream.quality || '')] ?? 0;
+
+  const tierScores = { remux: 120, bluray: 100, web: 80, hdtv: 10, dvdrip: -40, cam: -500, unknown: 0 };
+  score += tierScores[streamSourceTier(stream)] || 0;
+
+  const category = streamCategory(stream);
+  if (category === 'hls') score += 50;
+  else if (category === 'direct') score += 30;
+
+  const hdr = normalizeHdr(stream);
+  if (/\bDV\b/.test(hdr)) score += 45;
+  else if (hdr.includes('HDR10+')) score += 35;
+  else if (hdr) score += 25;
+
+  const codec = String(stream.codec || '').toUpperCase();
+  if (codec === 'AV1') score += 15;
+  else if (codec === 'HEVC') score += 12;
+  else if (codec === 'REMUX') score += 10;
+  else if (codec === 'H.264' || codec === 'H264' || codec === 'AVC') score += 5;
+
+  const hay = streamHaystack(stream);
+  if (/\b(proper|repack|rerip)\b/i.test(hay)) score += 20;
+  if (/\bimax\b/i.test(hay)) score += 10;
+
+  const langs = Array.isArray(stream.languages)
+    ? stream.languages.map((l) => String(l).toLowerCase())
+    : String(stream.languages || '').toLowerCase().split(',').map((l) => l.trim()).filter(Boolean);
+  if (langs.length > 0) {
+    score += langs.some((l) => l.includes('english') || l.includes('multi') || l.includes('dual')) ? 15 : -15;
+  }
+
   const seeds = Math.max(0, Number(stream.seeders) || 0);
-  // Reward quality while giving healthy seed count strong weight
-  return score + Math.log10(seeds + 1) * 85;
+  score += Math.min(140, Math.log10(seeds + 1) * 35);
+  const sizeBytes = Math.max(0, Number(stream.sizeBytes) || 0);
+  if (sizeBytes > 0) score += Math.min(25, Math.log10(sizeBytes / 1e9 + 1) * 12);
+  return score;
+}
+
+function qualityScore(stream) {
+  return streamScore(stream);
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1325,16 @@ function getFilteredStreamEntries() {
       return normalizeResolution(stream) === state.streamFilter;
     });
   }
+  if (state.streamSourceFilter && state.streamSourceFilter !== 'all') {
+    list = list.filter(({ stream }) => {
+      if (state.streamSourceFilter === 'instant') return streamCategory(stream) !== 'torrent';
+      if (state.streamSourceFilter === 'torrent') return streamCategory(stream) === 'torrent';
+      if (state.streamSourceFilter.startsWith('provider:')) {
+        return streamProviderId(stream) === state.streamSourceFilter.slice('provider:'.length);
+      }
+      return true;
+    });
+  }
   switch (state.streamSort) {
     case 'seeds':
       list.sort((a, b) => (Number(b.stream.seeders) || 0) - (Number(a.stream.seeders) || 0));
@@ -1301,14 +1423,24 @@ function renderStreamsSectionHtml() {
 
   const controlsHtml = `
     <div class="streams-controls">
-      <div class="filter-pills">
-        ${STREAM_FILTERS.map(
-          (f) =>
-            `<button type="button" class="chip${state.streamFilter === f ? ' is-active' : ''}" data-stream-filter="${esc(f)}" aria-pressed="${state.streamFilter === f}">${esc(f)}</button>`
-        ).join('')}
+      <div>
+        <div class="filter-pills">
+          ${STREAM_FILTERS.map(
+            (f) =>
+              `<button type="button" class="chip${state.streamFilter === f ? ' is-active' : ''}" data-stream-filter="${esc(f)}" aria-pressed="${state.streamFilter === f}">${esc(f)}</button>`
+          ).join('')}
+        </div>
+        <div class="filter-pills stream-source-pills" role="group" aria-label="Filter by source">
+          ${getStreamSourceFilters()
+            .map(
+              (f) =>
+                `<button type="button" class="chip${state.streamSourceFilter === f.value ? ' is-active' : ''}" data-stream-source-filter="${esc(f.value)}" aria-pressed="${state.streamSourceFilter === f.value}">${esc(f.label)}</button>`
+            )
+            .join('')}
+        </div>
       </div>
       <select class="sort-select" id="streamSortSelect" aria-label="Sort streams">
-        <option value="best"${state.streamSort === 'best' ? ' selected' : ''}>Best (Quality + Seeds)</option>
+        <option value="best"${state.streamSort === 'best' ? ' selected' : ''}>Best (Quality + Source + Seeds)</option>
         <option value="seeds"${state.streamSort === 'seeds' ? ' selected' : ''}>Most Seeders</option>
         <option value="largest"${state.streamSort === 'largest' ? ' selected' : ''}>Largest</option>
         <option value="smallest"${state.streamSort === 'smallest' ? ' selected' : ''}>Smallest</option>
@@ -1351,8 +1483,8 @@ function renderStreamsListArea({ resetLimit = false } = {}) {
   if (entries.length === 0) {
     area.innerHTML = `
       <div class="state-box" style="margin:12px auto">
-        <h3>No streams match “${esc(state.streamFilter)}”</h3>
-        <p>Try switching the quality filter back to All.</p>
+        <h3>No streams match the current filters</h3>
+        <p>Try switching the quality or source filter back to All.</p>
         <button type="button" class="btn btn-secondary btn-sm" data-stream-filter="All">Show All Streams</button>
       </div>
     `;
@@ -1369,6 +1501,11 @@ function updateStreamsControlsState() {
   if (!container) return;
   container.querySelectorAll('.filter-pills [data-stream-filter]').forEach((btn) => {
     const active = btn.dataset.streamFilter === state.streamFilter;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  container.querySelectorAll('[data-stream-source-filter]').forEach((btn) => {
+    const active = btn.dataset.streamSourceFilter === state.streamSourceFilter;
     btn.classList.toggle('is-active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
@@ -1480,6 +1617,11 @@ function renderStreamCard(stream, origIdx) {
   const languages = formatArrayOrString(stream.languages, 4);
   const provider = stream.provider || '';
   const codec = stream.codec || '';
+  const category = streamCategory(stream);
+  const tier = streamSourceTier(stream);
+  const tierLabel = { remux: 'REMUX', bluray: 'BluRay', cam: 'CAM', web: 'WEB-DL', hdtv: 'HDTV', dvdrip: 'DVDRip' }[tier] || '';
+  const sourceLabel = stream.providerLabel || STREAM_PROVIDER_LABELS[streamProviderId(stream)] || '';
+  const kindLabel = category === 'hls' ? 'HLS Instant' : category === 'direct' ? 'Direct' : '';
   const subtitle = stream.kind === 'hls'
     ? (stream.title || stream.filename || '')
     : (stream.filename || stream.rawTitle || stream.title || stream.rawName || '');
@@ -1501,10 +1643,13 @@ function renderStreamCard(stream, origIdx) {
       <div class="stream-info">
         <div class="stream-pills">
           ${res ? `<span class="spill ${resClass}">${esc(res)}</span>` : ''}
+          ${tierLabel ? `<span class="spill ${tier === 'cam' ? 'spill-cam' : 'spill-tier'}">${esc(tierLabel)}</span>` : ''}
           ${hdr ? `<span class="spill spill-hdr">${esc(hdr)}</span>` : ''}
           ${codec ? `<span class="spill">${esc(codec)}</span>` : ''}
           ${size ? `<span class="spill">${esc(size)}</span>` : ''}
           ${hasSeeds ? `<span class="spill ${seedClass}">▲ ${seeds}</span>` : ''}
+          ${kindLabel ? `<span class="spill spill-instant">${esc(kindLabel)}</span>` : ''}
+          ${sourceLabel && sourceLabel !== provider ? `<span class="spill spill-source">${esc(sourceLabel)}</span>` : ''}
           ${provider ? `<span class="spill">${esc(provider)}</span>` : ''}
           ${languages ? `<span class="spill">${esc(languages)}</span>` : ''}
         </div>
@@ -1564,6 +1709,7 @@ async function loadStreams(type, id) {
   state.streams = [];
   state.streamsSource = null;
   state.streamsWarning = null;
+  state.streamSourceFilter = 'all';
   state.streamLimit = STREAM_PAGE_SIZE;
   updateStreamsSectionDOM();
 
@@ -2616,6 +2762,14 @@ function bindEvents() {
     const filterBtn = evt.target.closest('[data-stream-filter]');
     if (filterBtn) {
       state.streamFilter = filterBtn.dataset.streamFilter;
+      if (state.streamFilter === 'All') state.streamSourceFilter = 'all';
+      updateStreamsControlsState();
+      renderStreamsListArea({ resetLimit: true });
+      return;
+    }
+    const sourceFilterBtn = evt.target.closest('[data-stream-source-filter]');
+    if (sourceFilterBtn) {
+      state.streamSourceFilter = sourceFilterBtn.dataset.streamSourceFilter || 'all';
       updateStreamsControlsState();
       renderStreamsListArea({ resetLimit: true });
       return;

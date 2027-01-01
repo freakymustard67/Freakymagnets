@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { isSafeHttpUrl, safeFilename } from './torrent-parser.js';
+import { isSafeHttpUrl, safeFilename, streamSourceTier } from './torrent-parser.js';
 
 export const DEFAULT_HDPLAY4U_BASE_URL = 'https://hdplay4u.net';
 export const DEFAULT_HDPLAY4U_SALT = 'f7329be5140bfa12d1865b74cb5b39a310bf83344e86a977dce89065d549f926';
@@ -351,6 +351,8 @@ function buildStreamObject({
 
   return {
     kind: 'hls',
+    category: 'hls',
+    sourceTier: streamSourceTier(`${printName} ${label} ${filename} ${displayTitle}`),
     isHls: true,
     format: 'hls',
     infoHash: null,
