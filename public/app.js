@@ -1,5 +1,7 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
+import { createPlayer, canPlayHlsStreams } from './player.js';
+
 const GENRES = [
   'All',
   'Action',
@@ -103,6 +105,7 @@ const state = {
 
   // Player modal
   playerJobId: null,
+  playerHlsUrl: null,
 
   // Confirm modal resolver
   confirmResolver: null,
@@ -188,8 +191,12 @@ const el = {
   playerModal: document.getElementById('playerModal'),
   playerModalTitle: document.getElementById('playerModalTitle'),
   playerModalFilename: document.getElementById('playerModalFilename'),
+  playerStage: document.querySelector('#playerModal .player-stage'),
   playerVideo: document.getElementById('playerVideo'),
   playerError: document.getElementById('playerError'),
+  playerErrorTitle: document.getElementById('playerErrorTitle'),
+  playerErrorBody: document.getElementById('playerErrorBody'),
+  playerHintText: document.getElementById('playerHintText'),
   playerCopyBtn: document.getElementById('playerCopyBtn'),
   playerDownloadBtn: document.getElementById('playerDownloadBtn'),
   playerErrorCopyBtn: document.getElementById('playerErrorCopyBtn'),
@@ -203,6 +210,15 @@ const el = {
 
   toastStack: document.getElementById('toastStack'),
 };
+
+const player = createPlayer({
+  video: el.playerVideo,
+  stage: el.playerStage,
+  errorEl: el.playerError,
+  errorTitleEl: el.playerErrorTitle,
+  errorBodyEl: el.playerErrorBody,
+  hintEl: el.playerHintText,
+});
 
 // ---------------------------------------------------------------------------
 // Security & Formatting Helpers
@@ -661,11 +677,9 @@ function closeModal(modalEl, { force = false } = {}) {
   modalStack.splice(idx, 1);
   modalEl.hidden = true;
   if (modalEl === el.playerModal) {
-    el.playerVideo.pause();
-    el.playerVideo.removeAttribute('src');
-    el.playerVideo.load();
-    el.playerError.hidden = true;
+    player.close();
     state.playerJobId = null;
+    state.playerHlsUrl = null;
   }
   if (modalEl === el.detailModal) {
     state.detailOpen = false;
@@ -1471,11 +1485,8 @@ function getStreamCardState(stream, origIdx) {
   let actionsSig = '';
 
   if (stream.kind === 'hls') {
-    const canNativeHls = Boolean(
-      typeof el.playerVideo?.canPlayType === 'function' &&
-      el.playerVideo.canPlayType('application/vnd.apple.mpegurl'),
-    );
-    const playHlsBtnHtml = canNativeHls
+    const canPlayHls = canPlayHlsStreams() && Boolean(stream.proxyUrl || stream.url);
+    const playHlsBtnHtml = canPlayHls
       ? `<button type="button" class="btn btn-ghost btn-sm" data-stream-play-hls="${origIdx}">Play HLS</button>`
       : '';
     if (job && job.status === 'ready') {
@@ -1512,7 +1523,7 @@ function getStreamCardState(stream, origIdx) {
         ${playHlsBtnHtml}
         <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-hls="${origIdx}">Copy HLS</button>
       `;
-      actionsSig = `hls-idle|${origIdx}|${canNativeHls ? 1 : 0}`;
+      actionsSig = `hls-idle|${origIdx}|${canPlayHls ? 1 : 0}`;
     }
     return {
       cardStateClass: kind === 'ready' ? 'is-ready' : kind === 'active' ? 'is-active' : '',
@@ -2216,17 +2227,29 @@ function openVideoPlayer(jobId) {
   const epCode = job.type === 'series' ? ` ${formatEpCode(job.season, job.episode)}` : '';
 
   state.playerJobId = jobId;
+  state.playerHlsUrl = null;
   el.playerModalTitle.textContent = `${job.title || 'Now Playing'}${epCode}`;
   el.playerModalFilename.textContent = job.filename || direct;
   el.playerDownloadBtn.href = download;
   el.playerErrorDownloadBtn.href = download;
-  el.playerError.hidden = true;
 
-  el.playerVideo.src = direct;
   openModal(el.playerModal, { focus: el.playerModal.querySelector('[data-close-modal="playerModal"]') });
-  el.playerVideo.play().catch(() => {
-    // Autoplay may be blocked by browser policy; user can click play manually
-  });
+  player.playDirect(direct);
+}
+
+function playHlsStream(stream) {
+  const raw = stream?.proxyUrl || stream?.url || '';
+  if (!raw) return;
+  const abs = /^https?:\/\//i.test(raw) ? raw : `${window.location.origin}${raw.startsWith('/') ? '' : '/'}${raw}`;
+  state.playerJobId = null;
+  state.playerHlsUrl = abs;
+  el.playerModalTitle.textContent = state.activeMeta?.name || stream.title || 'HLS Stream';
+  el.playerModalFilename.textContent = stream.title || stream.filename || abs;
+  el.playerDownloadBtn.href = abs;
+  el.playerErrorDownloadBtn.href = abs;
+
+  openModal(el.playerModal, { focus: el.playerModal.querySelector('[data-close-modal="playerModal"]') });
+  player.playHls(abs);
 }
 
 async function fetchJobsSnapshot() {
@@ -2768,19 +2791,7 @@ function bindEvents() {
     const playHlsBtn = evt.target.closest('[data-stream-play-hls]');
     if (playHlsBtn) {
       const stream = state.streams[Number(playHlsBtn.dataset.streamPlayHls)];
-      if (stream) {
-        const raw = stream.proxyUrl || stream.url || '';
-        const abs = /^https?:\/\//i.test(raw) ? raw : `${window.location.origin}${raw.startsWith('/') ? '' : '/'}${raw}`;
-        state.playerJobId = null;
-        el.playerModalTitle.textContent = state.activeMeta?.name || stream.title || 'HLS Stream';
-        el.playerModalFilename.textContent = stream.title || stream.filename || abs;
-        el.playerDownloadBtn.href = abs;
-        el.playerErrorDownloadBtn.href = abs;
-        el.playerError.hidden = true;
-        el.playerVideo.src = abs;
-        openModal(el.playerModal, { focus: el.playerModal.querySelector('[data-close-modal="playerModal"]') });
-        el.playerVideo.play().catch(() => {});
-      }
+      if (stream) playHlsStream(stream);
       return;
     }
     const copyLinkBtn = evt.target.closest('[data-stream-copy-link]');
@@ -2816,13 +2827,11 @@ function bindEvents() {
     }
   });
 
-  // Video player events
-  el.playerVideo.addEventListener('error', () => {
-    if (el.playerModal.hidden) return;
-    el.playerError.hidden = false;
-  });
-
   const copyActivePlayerLink = () => {
+    if (state.playerHlsUrl) {
+      copyText(state.playerHlsUrl, 'HLS stream link copied!');
+      return;
+    }
     const job = state.jobs.find((j) => j.id === state.playerJobId);
     if (job?.directUrl) copyText(jobDirectLink(job), 'Direct link copied — open in VLC/MPV!');
   };
