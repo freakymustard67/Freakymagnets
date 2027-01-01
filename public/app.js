@@ -19,7 +19,12 @@ const GENRES = [
 
 const STREAM_FILTERS = ['All', '4K', '1080p', '720p', 'HDR'];
 const STREAM_PAGE_SIZE = 30;
-const TOKEN_STORAGE_KEY = 'freakymagnets.accessToken';
+
+const SIGN_OUT_ICON = `<svg class="signout-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+  <polyline points="16 17 21 12 16 7"></polyline>
+  <line x1="21" y1="12" x2="9" y2="12"></line>
+</svg>`;
 
 const POSTER_FALLBACK =
   'data:image/svg+xml;charset=utf-8,' +
@@ -70,11 +75,12 @@ const state = {
   jobFilter: 'all', // 'all' | 'active' | 'ready' | 'error'
   sseState: 'connecting', // 'connecting' | 'live' | 'polling' | 'unauthorized'
 
-  // Auth / token state
+  // Session auth state (HttpOnly fm_session cookie; login lives at /login)
   authRequired: false,
+  authenticated: false,
   authState: 'unknown', // 'unknown' | 'ok' | 'unauthorized'
-  token: readStoredToken(),
-  rejectedToken: '',
+  signingOut: false,
+  redirectingToLogin: false,
 
   // Detail modal state
   detailOpen: false,
@@ -117,7 +123,7 @@ const el = {
   brandBtn: document.getElementById('brandBtn'),
   searchInput: document.getElementById('searchInput'),
   searchClearBtn: document.getElementById('searchClearBtn'),
-  tokenBtn: document.getElementById('tokenBtn'),
+  signOutBtn: document.getElementById('signOutBtn'),
   pasteMagnetBtn: document.getElementById('pasteMagnetBtn'),
   downloadsPasteMagnetBtn: document.getElementById('downloadsPasteMagnetBtn'),
   cachePillBtn: document.getElementById('cachePillBtn'),
@@ -195,16 +201,6 @@ const el = {
   confirmCancelBtn: document.getElementById('confirmCancelBtn'),
   confirmAcceptBtn: document.getElementById('confirmAcceptBtn'),
 
-  tokenModal: document.getElementById('tokenModal'),
-  tokenModalTitle: document.getElementById('tokenModalTitle'),
-  tokenModalSubtitle: document.getElementById('tokenModalSubtitle'),
-  tokenForm: document.getElementById('tokenForm'),
-  tokenInput: document.getElementById('tokenInput'),
-  tokenFormError: document.getElementById('tokenFormError'),
-  tokenSubmitBtn: document.getElementById('tokenSubmitBtn'),
-  tokenCancelBtn: document.getElementById('tokenCancelBtn'),
-  tokenCloseBtn: document.getElementById('tokenCloseBtn'),
-
   toastStack: document.getElementById('toastStack'),
 };
 
@@ -219,29 +215,6 @@ function esc(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
-}
-
-function readStoredToken() {
-  try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-function storeToken(token) {
-  try {
-    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    else localStorage.removeItem(TOKEN_STORAGE_KEY);
-  } catch {
-    // storage unavailable (private mode / blocked) — token stays in memory only
-  }
-}
-
-function authHeaders(extra = {}) {
-  const headers = { ...extra };
-  if (state.token) headers.Authorization = `Bearer ${state.token}`;
-  return headers;
 }
 
 function setText(node, value) {
@@ -301,14 +274,14 @@ function absoluteUrl(raw) {
   return '';
 }
 
-function withToken(rawUrl) {
+function publicDlLink(rawUrl) {
   const href = absoluteUrl(rawUrl);
   if (!href) return '';
-  if (!state.token) return href;
   try {
     const parsed = new URL(href, window.location.origin);
-    if (parsed.pathname !== '/dl' && !parsed.pathname.startsWith('/dl/')) return parsed.href;
-    parsed.searchParams.set('token', state.token);
+    if (parsed.pathname === '/dl' || parsed.pathname.startsWith('/dl/')) {
+      parsed.searchParams.delete('token');
+    }
     return parsed.href;
   } catch {
     return href;
@@ -316,14 +289,14 @@ function withToken(rawUrl) {
 }
 
 function jobDirectLink(job) {
-  return job ? withToken(job.directUrl) : '';
+  return job ? publicDlLink(job.directUrl) : '';
 }
 
 function jobDownloadLink(job) {
   if (!job) return '';
-  const explicit = withToken(job.downloadUrl);
+  const explicit = publicDlLink(job.downloadUrl);
   if (explicit) return explicit;
-  const direct = withToken(job.directUrl);
+  const direct = publicDlLink(job.directUrl);
   if (!direct) return '';
   try {
     const parsed = new URL(direct, window.location.origin);
@@ -547,8 +520,8 @@ function qualityScore(stream) {
 
 async function apiFetch(url, options = {}) {
   const { skipAuthHandling = false, ...rest } = options;
-  const headers = authHeaders(rest.headers || {});
-  let fetchOptions = { ...rest, headers };
+  const headers = { ...(rest.headers || {}) };
+  let fetchOptions = { credentials: 'same-origin', ...rest, headers };
   if (rest.body && typeof rest.body === 'object' && !(rest.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     fetchOptions = { ...fetchOptions, body: JSON.stringify(rest.body) };
@@ -557,7 +530,7 @@ async function apiFetch(url, options = {}) {
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json().catch(() => ({})) : await res.text();
   if (res.status === 401) {
-    const message = (data && typeof data === 'object' && (data.error || data.message)) || 'Unauthorized: valid access token required';
+    const message = (data && typeof data === 'object' && (data.error || data.message)) || 'Your session has expired. Please sign in again.';
     if (!skipAuthHandling) handleUnauthorized();
     const err = new Error(message);
     err.status = 401;
@@ -771,127 +744,81 @@ function resolveConfirm(result) {
 }
 
 // ---------------------------------------------------------------------------
-// Auth / Token Gate
+// Session Auth & Sign Out
 // ---------------------------------------------------------------------------
 
+function revealApp() {
+  document.documentElement.classList.remove('auth-boot');
+}
+
+function loginRedirectUrl() {
+  const next = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+  return `/login?next=${encodeURIComponent(next)}`;
+}
+
+function redirectToLogin() {
+  if (state.redirectingToLogin) return;
+  state.redirectingToLogin = true;
+  stopLiveUpdates();
+  window.location.replace(loginRedirectUrl());
+}
+
 function renderAuthUi() {
-  const showTokenBtn = state.authRequired || Boolean(state.token);
-  setHidden(el.tokenBtn, !showTokenBtn);
-  if (showTokenBtn) {
-    el.tokenBtn.title = state.token ? 'Access token configured — click to change' : 'Access token required — click to enter';
+  const showSignOut = Boolean(state.authRequired && state.authenticated);
+  setHidden(el.signOutBtn, !showSignOut);
+  if (showSignOut && !state.signingOut) {
+    el.signOutBtn.title = 'Sign out';
+    setAttr(el.signOutBtn, 'aria-label', 'Sign out');
   }
 }
 
-function setTokenError(message) {
-  if (!el.tokenFormError) return;
-  const text = message || '';
-  setText(el.tokenFormError, text);
-  setHidden(el.tokenFormError, !text);
-}
-
-function setTokenBusy(busy) {
-  if (!el.tokenSubmitBtn) return;
-  el.tokenSubmitBtn.disabled = busy;
+function setSignOutBusy(busy) {
+  if (!el.signOutBtn) return;
+  el.signOutBtn.disabled = busy;
+  setAttr(el.signOutBtn, 'aria-busy', busy ? 'true' : 'false');
   if (busy) {
-    el.tokenSubmitBtn.innerHTML = `<span class="spinner"></span><span>Checking…</span>`;
+    setAttr(el.signOutBtn, 'aria-label', 'Signing out…');
+    el.signOutBtn.title = 'Signing out…';
+    el.signOutBtn.innerHTML = `<span class="spinner"></span><span class="hide-sm signout-label">Signing out…</span>`;
   } else {
-    el.tokenSubmitBtn.innerHTML = `<span>Unlock</span>`;
+    setAttr(el.signOutBtn, 'aria-label', 'Sign out');
+    el.signOutBtn.title = 'Sign out';
+    el.signOutBtn.innerHTML = `${SIGN_OUT_ICON}<span class="hide-sm signout-label">Sign out</span>`;
   }
 }
 
-function showTokenGate({ required = state.authRequired, message = '' } = {}) {
-  const isRequired = Boolean(required) || state.authState === 'unauthorized';
-  el.tokenModal.dataset.dismissible = isRequired ? '0' : '1';
-  el.tokenModalTitle.textContent = isRequired ? 'Access token required' : 'Access token';
-  el.tokenModalSubtitle.textContent = isRequired
-    ? 'This server is protected with ACCESS_TOKEN. Enter the token to unlock the catalog and download queue.'
-    : 'Set or replace the access token used for this server. Clear the field and submit to stop sending a token.';
-  setHidden(el.tokenCloseBtn, isRequired);
-  setHidden(el.tokenCancelBtn, isRequired);
-  el.tokenInput.value = state.rejectedToken || state.token || '';
-  setTokenError(message);
-  setTokenBusy(false);
-  openModal(el.tokenModal, { focus: el.tokenInput, dismissible: !isRequired });
-  if (el.tokenInput.value) {
-    try {
-      el.tokenInput.select();
-    } catch {
-      // ignore
-    }
+async function handleSignOut() {
+  if (state.signingOut) return;
+  state.signingOut = true;
+  setSignOutBusy(true);
+  stopLiveUpdates();
+  try {
+    const res = await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok && res.status !== 401) throw new Error(`Server responded with ${res.status}.`);
+    state.authenticated = false;
+    state.authState = 'unauthorized';
+    const next = encodeURIComponent(`${window.location.pathname}${window.location.search}${window.location.hash}`);
+    window.location.replace(`/login?signedout=1&next=${next}`);
+  } catch (err) {
+    state.signingOut = false;
+    setSignOutBusy(false);
+    showToast(err?.message ? `Could not sign out: ${err.message}` : 'Could not sign out. Check your connection.', 'error');
+    if (state.authState === 'ok') connectEvents();
   }
 }
 
 function handleUnauthorized() {
-  if (state.authState === 'unauthorized') {
-    if (el.tokenModal.hidden) showTokenGate({ required: true });
-    return;
-  }
+  if (state.authState === 'unauthorized') return;
   state.authState = 'unauthorized';
-  const hadToken = Boolean(state.token);
-  if (hadToken) {
-    state.rejectedToken = state.token;
-    state.token = '';
-    storeToken('');
-  }
-  stopLiveUpdates();
+  state.authenticated = false;
   setSseIndicator('unauthorized');
   renderAuthUi();
-  renderCache();
-  if (state.view === 'downloads') renderDownloads();
-  showTokenGate({
-    required: true,
-    message: hadToken ? 'The saved access token was rejected. Enter a valid token.' : '',
-  });
-}
-
-async function handleTokenSubmit(evt) {
-  evt.preventDefault();
-  const token = el.tokenInput.value.trim();
-  if (!token) {
-    if (el.tokenModal.dataset.dismissible === '1') {
-      state.token = '';
-      state.rejectedToken = '';
-      storeToken('');
-      closeModal(el.tokenModal, { force: true });
-      renderAuthUi();
-      if (state.authRequired) {
-        handleUnauthorized();
-      } else {
-        showToast('Access token cleared.', 'info');
-      }
-      return;
-    }
-    setTokenError('Enter the access token configured on the server.');
-    el.tokenInput.focus();
-    return;
-  }
-  setTokenError('');
-  setTokenBusy(true);
-  try {
-    const res = await fetch('/api/jobs', {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: 'no-store',
-    });
-    if (res.status === 401) throw new Error('Invalid access token. Check ACCESS_TOKEN on the server and try again.');
-    if (!res.ok) throw new Error(`Server responded with ${res.status}.`);
-    const data = await res.json().catch(() => null);
-    state.token = token;
-    state.rejectedToken = '';
-    state.authState = 'ok';
-    storeToken(token);
-    closeModal(el.tokenModal, { force: true });
-    renderAuthUi();
-    showToast('Access token accepted.', 'success');
-    if (data && Array.isArray(data.jobs)) applyServerState(data);
-    await loadCatalog({ reset: true });
-    if (state.authState === 'unauthorized') return;
-    connectEvents();
-  } catch (err) {
-    setTokenError(err.message || 'Could not validate the access token.');
-    el.tokenInput.focus();
-  } finally {
-    setTokenBusy(false);
-  }
+  redirectToLogin();
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,7 +1681,7 @@ async function loadStreams(type, id) {
   } catch (err) {
     if (reqId !== state.streamsRequestId) return;
     state.streamsError = err.unauthorized
-      ? 'Access token required — enter a valid token to load streams.'
+      ? 'Your session has expired — sign in again to load streams.'
       : err.message || 'Could not fetch streams.';
   } finally {
     if (reqId === state.streamsRequestId) {
@@ -1958,7 +1885,7 @@ function renderCache() {
     setStyleWidth(el.cachePillFill, '0%');
     el.cachePillFill.classList.remove('is-high');
     setText(el.cacheUsedLabel, '— used');
-    setText(el.cacheCapLabel, 'Access token required');
+    setText(el.cacheCapLabel, 'Sign in required');
     setStyleWidth(el.cacheProgressFill, '0%');
     el.cacheProgressFill.classList.remove('is-danger');
     setAttr(el.cacheProgressTrack, 'aria-valuenow', '0');
@@ -2033,11 +1960,9 @@ function renderDownloadsUnauthorized() {
         <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
       </svg>
     </div>
-    <h3>Access token required</h3>
-    <p>This server is protected with ACCESS_TOKEN. Enter a valid token to view your download queue.</p>
-    <button type="button" class="btn btn-primary" id="openTokenGateBtn">Enter Access Token</button>
+    <h3>Sign in required</h3>
+    <p>Your session has expired. Redirecting you to sign in…</p>
   `;
-  document.getElementById('openTokenGateBtn')?.addEventListener('click', () => showTokenGate({ required: true }));
 }
 
 function renderDownloadsEmpty() {
@@ -2489,7 +2414,8 @@ async function connectEvents() {
   try {
     res = await fetch('/api/events', {
       method: 'GET',
-      headers: authHeaders({ Accept: 'text/event-stream' }),
+      credentials: 'same-origin',
+      headers: { Accept: 'text/event-stream' },
       cache: 'no-store',
       signal: controller.signal,
     });
@@ -2567,16 +2493,11 @@ function updateStremioManifestUrl() {
 }
 
 function openStremioModal() {
-  const saved = (state.token || readStoredToken() || '').trim();
-  if (saved && !el.stremioTokenInput.value) el.stremioTokenInput.value = saved;
   updateStremioManifestUrl();
   openModal(el.stremioModal, { focus: el.stremioCopyManifestBtn });
 }
 
 function handleStremioTokenInput() {
-  const token = (el.stremioTokenInput.value || '').trim();
-  state.token = token;
-  storeToken(token);
   updateStremioManifestUrl();
 }
 
@@ -2667,11 +2588,8 @@ function bindEvents() {
   el.cachePillBtn.addEventListener('click', () => switchNav('downloads'));
   el.miniBarJumpBtn.addEventListener('click', () => switchNav('downloads'));
 
-  // Access token dialog
-  el.tokenBtn.addEventListener('click', () => {
-    showTokenGate({ required: state.authState === 'unauthorized' });
-  });
-  el.tokenForm.addEventListener('submit', handleTokenSubmit);
+  // Sign out
+  el.signOutBtn.addEventListener('click', handleSignOut);
   el.cacheItemsDetails.addEventListener('toggle', () => {
     if (el.cacheItemsDetails.open) renderCacheItems();
   });
@@ -2923,7 +2841,7 @@ function bindEvents() {
     });
   });
 
-  for (const modal of [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal, el.tokenModal]) {
+  for (const modal of [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal]) {
     modal.addEventListener('click', (evt) => {
       if (evt.target === modal) {
         if (modal === el.confirmModal) resolveConfirm(false);
@@ -2972,41 +2890,70 @@ function bindEvents() {
 // Init
 // ---------------------------------------------------------------------------
 
-async function startAuthenticatedSession() {
-  if (state.authState === 'unauthorized' && !state.token) return;
-  state.authState = 'ok';
-  setSseIndicator(pollTimer ? 'polling' : 'connecting');
-  renderAuthUi();
-  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot()]);
-  if (state.authState === 'unauthorized') return;
-  connectEvents();
+async function fetchSessionState() {
+  try {
+    const res = await fetch('/api/auth/session', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object') {
+        return {
+          authRequired: Boolean(data.authRequired),
+          authenticated: data.authenticated !== false,
+        };
+      }
+    }
+  } catch {
+    // fall through to the health check
+  }
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (res.ok) {
+      const health = await res.json().catch(() => null);
+      if (health && typeof health === 'object') {
+        const authRequired = Boolean(health.authRequired);
+        return { authRequired, authenticated: !authRequired };
+      }
+    }
+  } catch {
+    // server unreachable — let the app boot and show its own error states
+  }
+  return { authRequired: false, authenticated: true };
 }
 
 async function init() {
+  try {
+    localStorage.removeItem('freakymagnets.accessToken');
+  } catch {
+    // storage unavailable — nothing to clean up
+  }
   renderGenreChips();
   bindEvents();
-  state.token = readStoredToken();
   renderAuthUi();
   renderCache();
 
-  let health = null;
-  try {
-    const res = await fetch('/api/health', { cache: 'no-store' });
-    if (res.ok) health = await res.json().catch(() => null);
-  } catch {
-    // health check failed — fall through and try normal startup
-  }
-  state.authRequired = Boolean(health && health.authRequired);
-  renderAuthUi();
-  if (state.authRequired && !state.token) {
+  const session = await fetchSessionState();
+  state.authRequired = session.authRequired;
+  state.authenticated = session.authenticated;
+
+  if (state.authRequired && !state.authenticated) {
     state.authState = 'unauthorized';
+    renderAuthUi();
     setSseIndicator('unauthorized');
-    renderCache();
-    if (state.view === 'downloads') renderDownloads();
-    showTokenGate({ required: true });
+    redirectToLogin();
     return;
   }
-  await startAuthenticatedSession();
+
+  state.authState = 'ok';
+  renderAuthUi();
+  revealApp();
+  setSseIndicator('connecting');
+  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot()]);
+  if (state.authState === 'unauthorized') return;
+  connectEvents();
 }
 
 init();
