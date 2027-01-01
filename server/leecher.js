@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildMagnet,
+  directJobIdFor,
   formatBytes,
+  isDirectJobId,
+  isSafeHttpUrl,
   isValidInfoHash,
   isValidJobId,
   isVideoFilename,
@@ -74,6 +77,7 @@ export class LeecherManager {
     maxConcurrentStreams = 16,
     streamIdleTimeoutMs = 120_000,
     webTorrentFactory = null,
+    fetchImpl = globalThis.fetch,
   }) {
     this.cache = cache;
     this.maxConns = maxConns;
@@ -88,6 +92,7 @@ export class LeecherManager {
     this.maxConcurrentStreams = maxConcurrentStreams;
     this.streamIdleTimeoutMs = streamIdleTimeoutMs;
     this.webTorrentFactory = webTorrentFactory;
+    this.fetchImpl = fetchImpl;
 
     this.clients = new Set();
     this.jobs = new Map();
@@ -98,7 +103,7 @@ export class LeecherManager {
     this.cache.getProtectedIds = () => this.getProtectedIds();
     this.cache.onEvict = (id) => {
       const job = this.jobs.get(id);
-      if (job && !job.torrent && !this._hasActiveStreams(id)) {
+      if (job && !job.torrent && !this._hasActiveStreams(id) && !job.abortController) {
         this.jobs.delete(id);
       }
     };
@@ -107,7 +112,9 @@ export class LeecherManager {
   _restoredJob(entry, magnet, overrides = {}) {
     return {
       id: entry.id,
-      infoHash: entry.infoHash,
+      kind: entry.kind || 'torrent',
+      sourceUrl: entry.sourceUrl || '',
+      infoHash: entry.infoHash || null,
       fileIdx: entry.fileIdx ?? null,
       magnet,
       title: entry.title || entry.filename || entry.id,
@@ -151,16 +158,19 @@ export class LeecherManager {
   init() {
     let changed = false;
     for (const entry of this.cache.listEntries()) {
-      if (!isValidInfoHash(entry.infoHash)) {
-        console.warn(`[leecher] skipping cached entry ${entry.id}: invalid or missing infoHash`);
-        continue;
-      }
-      let magnet;
-      try {
-        magnet = buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename });
-      } catch (err) {
-        console.warn(`[leecher] skipping cached entry ${entry.id}: ${err.message}`);
-        continue;
+      const direct = entry.kind === 'direct' || isDirectJobId(entry.id);
+      let magnet = '';
+      if (!direct) {
+        if (!isValidInfoHash(entry.infoHash)) {
+          console.warn(`[leecher] skipping cached entry ${entry.id}: invalid or missing infoHash`);
+          continue;
+        }
+        try {
+          magnet = buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename });
+        } catch (err) {
+          console.warn(`[leecher] skipping cached entry ${entry.id}: ${err.message}`);
+          continue;
+        }
       }
 
       if (entry.status === 'ready') {
@@ -317,7 +327,8 @@ export class LeecherManager {
   }
 
   _serializeJob(job, baseUrl = '') {
-    const safeName = safeFilename(job.filename || job.title || `${job.infoHash.slice(0, 8)}.mkv`);
+    const fallbackStem = (job.infoHash || job.id || 'stream').slice(0, 8);
+    const safeName = safeFilename(job.filename || job.title || `${fallbackStem}.mkv`);
     const encodedName = safeEncodeURIComponent(safeName);
     const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
     const directUrl = `${prefix}/dl/${job.id}/${encodedName}`;
@@ -325,7 +336,9 @@ export class LeecherManager {
 
     return {
       id: job.id,
-      infoHash: job.infoHash,
+      kind: job.kind || 'torrent',
+      infoHash: job.infoHash || null,
+      sourceUrl: job.kind === 'direct' ? (job.sourceUrl || '') : undefined,
       fileIdx: job.fileIdx,
       title: job.title,
       filename: safeName,
@@ -374,6 +387,45 @@ export class LeecherManager {
       clearInterval(job.progressTimer);
       job.progressTimer = null;
     }
+  }
+
+  _notifyJobWaiters(job) {
+    if (!job?.waiters || job.waiters.size === 0) return;
+    const waiters = [...job.waiters];
+    job.waiters.clear();
+    for (const waiter of waiters) {
+      try {
+        waiter(job);
+      } catch {
+        // ignore waiter errors
+      }
+    }
+  }
+
+  /**
+   * Resolve once `until(job)` is truthy, the job disappears, or the timeout elapses.
+   */
+  waitForJob(id, { timeoutMs = 30_000, until = (job) => job.status === 'ready' || job.status === 'error' } = {}) {
+    const job = this.jobs.get(id);
+    if (!job || until(job)) return Promise.resolve(job || null);
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        job.waiters?.delete(check);
+        resolve(this.jobs.get(id) || job);
+      };
+      const check = () => {
+        const current = this.jobs.get(id);
+        if (!current || until(current)) finish();
+      };
+      const timer = setTimeout(finish, Math.max(0, timeoutMs));
+      if (typeof timer.unref === 'function') timer.unref();
+      if (!job.waiters) job.waiters = new Set();
+      job.waiters.add(check);
+    });
   }
 
   _clearMetadataTimer(job) {
@@ -593,7 +645,9 @@ export class LeecherManager {
 
     this.cache.upsertEntry({
       id: job.id,
-      infoHash: job.infoHash,
+      kind: job.kind || 'torrent',
+      sourceUrl: job.sourceUrl || '',
+      infoHash: job.infoHash || '',
       fileIdx: job.fileIdx,
       relativeFilePath: job.relativeFilePath,
       filename: job.filename,
@@ -609,6 +663,7 @@ export class LeecherManager {
       lastAccessedAt: job.lastAccessedAt,
     });
     this.cache.saveSync();
+    this._notifyJobWaiters(job);
 
     // Stop seeding after completion to preserve upload bandwidth while keeping files on disk.
     // Defer destroy if an active HTTP stream is currently reading from the WebTorrent file stream.
@@ -636,6 +691,7 @@ export class LeecherManager {
       lastAccessedAt: job.lastAccessedAt,
     });
     this._destroyTorrent(job, { destroyStore: false });
+    this._notifyJobWaiters(job);
   }
 
   /**
@@ -814,6 +870,8 @@ export class LeecherManager {
 
     const job = {
       id,
+      kind: 'torrent',
+      sourceUrl: '',
       infoHash,
       fileIdx,
       magnet,
@@ -882,6 +940,419 @@ export class LeecherManager {
     return { job: this._serializeJob(job, baseUrl), reused: false };
   }
 
+  _activeJobCount() {
+    let active = 0;
+    for (const candidate of this.jobs.values()) {
+      if (candidate.status === 'resolving' || candidate.status === 'downloading') active += 1;
+    }
+    return active;
+  }
+
+  /**
+   * Admit a direct-URL download against maxJobBytes, cache cap, free disk, and
+   * reservations for other active downloads.
+   */
+  _admitDirectSize(job, sizeBytes) {
+    const size = Math.max(0, Math.floor(Number(sizeBytes) || 0));
+    if (size <= 0) return true;
+
+    if (this.maxJobBytes > 0 && size > this.maxJobBytes) {
+      this._failJob(
+        job,
+        `File is too large (${formatBytes(size)}); maximum per-job size is ${formatBytes(this.maxJobBytes)}.`,
+      );
+      return false;
+    }
+
+    const cap = this.cache.capBytes;
+    if (cap > 0 && size > cap) {
+      this._failJob(
+        job,
+        `File is too large to cache (${formatBytes(size)}); cache cap is ${formatBytes(cap)}.`,
+      );
+      return false;
+    }
+
+    const reservedOthers = this._reservedBytesForOthers(job.id);
+    const minFree = this.cache.minFreeDiskBytes || 0;
+    const result = this.cache.enforceCap({
+      protectedIds: this.getProtectedIds([job.id]),
+      incomingBytes: size + reservedOthers,
+    });
+
+    if (cap > 0 && result.usedBytes + reservedOthers + size > cap) {
+      const available = Math.max(0, cap - result.usedBytes - reservedOthers);
+      this._failJob(
+        job,
+        `File does not fit in the cache cap (${formatBytes(size)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).`,
+      );
+      return false;
+    }
+
+    if (result.freeDiskBytes < minFree + reservedOthers + size) {
+      this._failJob(
+        job,
+        `Not enough free disk space to cache this file (${formatBytes(size)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).`,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  /**
+   * Start (or reuse) a direct-URL download job. The server downloads the file
+   * into the cache directory and serves it from /dl; only the URL-derived job
+   * ID and source URL are stored.
+   */
+  async startDirectJob(input = {}, baseUrl = '') {
+    const rawUrl = String(input.url || '').trim();
+    if (!rawUrl) {
+      throw httpError(400, 'url is required');
+    }
+    if (!isSafeHttpUrl(rawUrl)) {
+      throw httpError(400, 'Invalid URL: expected a public http(s) file URL');
+    }
+
+    const id = directJobIdFor(rawUrl);
+    const now = Date.now();
+
+    const existing = this.jobs.get(id);
+    if (existing) {
+      existing.lastAccessedAt = now;
+      if (input.title && !existing.title) existing.title = String(input.title);
+      this.cache.touch(id);
+
+      if (existing.status === 'ready') {
+        const diskPath = this.cache.resolveEntryFile(id);
+        if (diskPath && fs.existsSync(diskPath)) {
+          return { job: this._serializeJob(existing, baseUrl), reused: true };
+        }
+        this.jobs.delete(id);
+      } else if (existing.status === 'resolving' || existing.status === 'downloading') {
+        return { job: this._serializeJob(existing, baseUrl), reused: true };
+      } else if (existing.status === 'error') {
+        this._clearTimers(existing);
+        this.jobs.delete(id);
+        this._notifyJobWaiters(existing);
+      }
+    }
+
+    const cachedEntry = this.cache.getEntry(id);
+    if (cachedEntry && cachedEntry.status === 'ready') {
+      const diskPath = this.cache.resolveEntryFile(cachedEntry);
+      if (diskPath && fs.existsSync(diskPath)) {
+        const size = fs.statSync(diskPath).size;
+        const restored = this._restoredJob(
+          { ...cachedEntry, kind: 'direct', sourceUrl: cachedEntry.sourceUrl || rawUrl },
+          '',
+          {
+            title: cachedEntry.title || input.title || cachedEntry.filename || id,
+            filename: cachedEntry.filename || path.basename(diskPath),
+            downloadedBytes: size,
+            totalBytes: size,
+            lastAccessedAt: now,
+          },
+        );
+        this.jobs.set(id, restored);
+        this.cache.touch(id);
+        return { job: this._serializeJob(restored, baseUrl), reused: true };
+      }
+    }
+
+    if (this.closing) {
+      throw httpError(503, 'Server is shutting down');
+    }
+
+    if (this.maxConcurrentJobs > 0 && this._activeJobCount() >= this.maxConcurrentJobs) {
+      throw httpError(
+        429,
+        `Too many concurrent downloads (max ${this.maxConcurrentJobs}). Wait for an active download to finish.`,
+      );
+    }
+
+    this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
+    this.cache.removeEntry(id);
+    const entryDir = this.cache.ensureEntryDir(id);
+
+    const urlBasename = (() => {
+      try {
+        const segment = new URL(rawUrl).pathname.split('/').filter(Boolean).pop() || '';
+        return decodeURIComponent(segment);
+      } catch {
+        return '';
+      }
+    })();
+    const fallbackName = `download-${id.slice(2, 10)}.mp4`;
+    const filename = safeFilename(
+      input.filename ? String(input.filename) : (urlBasename || input.title || fallbackName),
+      fallbackName,
+    );
+
+    const job = {
+      id,
+      kind: 'direct',
+      sourceUrl: rawUrl,
+      infoHash: null,
+      fileIdx: null,
+      magnet: '',
+      title: String(input.title || filename),
+      filename,
+      relativeFilePath: filename,
+      type: String(input.type || ''),
+      imdbId: String(input.imdbId || ''),
+      season: input.season ?? null,
+      episode: input.episode ?? null,
+      poster: String(input.poster || ''),
+      status: 'downloading',
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: Math.max(0, Math.floor(Number(input.sizeBytes) || 0)),
+      downloadSpeed: 0,
+      uploadSpeed: 0,
+      peers: 0,
+      etaSeconds: null,
+      error: null,
+      createdAt: now,
+      lastAccessedAt: now,
+      torrent: null,
+      targetFile: null,
+      metadataTimer: null,
+      progressTimer: null,
+      pendingDestroy: false,
+      finalized: false,
+      client: null,
+      lastProgressAt: now,
+      lastDownloadedBytes: 0,
+      abortController: new AbortController(),
+      waiters: new Set(),
+    };
+
+    this.jobs.set(id, job);
+    this.cache.upsertEntry({
+      id,
+      kind: 'direct',
+      sourceUrl: rawUrl,
+      infoHash: '',
+      fileIdx: null,
+      relativeFilePath: filename,
+      filename,
+      title: job.title,
+      poster: job.poster,
+      type: job.type,
+      imdbId: job.imdbId,
+      season: job.season,
+      episode: job.episode,
+      sizeBytes: 0,
+      status: 'downloading',
+      error: null,
+      createdAt: now,
+      lastAccessedAt: now,
+    });
+
+    job.downloadPromise = this._downloadDirect(job, entryDir).catch((err) => {
+      if (!job.finalized && job.status !== 'ready') {
+        this._failJob(job, err?.message || 'Direct download failed');
+      }
+    });
+
+    return { job: this._serializeJob(job, baseUrl), reused: false };
+  }
+
+  async _downloadDirect(job, entryDir) {
+    const finalPath = path.join(entryDir, job.relativeFilePath);
+    const partPath = `${finalPath}.part`;
+    const controller = job.abortController;
+    let writer = null;
+    let idleTimer = null;
+    let idleTimedOut = false;
+    let lastCacheUpdate = 0;
+    let downloaded = 0;
+
+    const clearIdle = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+    const armIdle = () => {
+      clearIdle();
+      if (!(this.stallTimeoutMs > 0)) return;
+      idleTimer = setTimeout(() => {
+        idleTimedOut = true;
+        try {
+          controller.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }, this.stallTimeoutMs);
+      if (typeof idleTimer.unref === 'function') idleTimer.unref();
+    };
+
+    const cleanupPartial = () => {
+      try {
+        if (writer && !writer.destroyed) writer.destroy();
+      } catch {
+        // ignore
+      }
+      writer = null;
+      try {
+        fs.rmSync(partPath, { force: true });
+      } catch {
+        // ignore
+      }
+    };
+
+    try {
+      armIdle();
+      const response = await this.fetchImpl(job.sourceUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        signal: controller.signal,
+        headers: { 'User-Agent': 'Freakymagnets/1.0' },
+      });
+      if (!response.ok) {
+        throw new Error(`Direct download failed: upstream HTTP ${response.status}`);
+      }
+
+      const headerLength = Number(response.headers?.get?.('content-length'));
+      if (Number.isFinite(headerLength) && headerLength > 0) {
+        job.totalBytes = headerLength;
+        if (!this._admitDirectSize(job, headerLength)) {
+          cleanupPartial();
+          return;
+        }
+      }
+
+      writer = fs.createWriteStream(partPath);
+      const reader = response.body?.getReader ? response.body.getReader() : null;
+      const startedAt = Date.now();
+
+      const onChunk = (chunk) => {
+        downloaded += chunk.length;
+        armIdle();
+        if (this.maxJobBytes > 0 && downloaded > this.maxJobBytes) {
+          throw new Error(`File is too large (${formatBytes(downloaded)}); maximum per-job size is ${formatBytes(this.maxJobBytes)}.`);
+        }
+        if (this.cache.capBytes > 0 && downloaded > this.cache.capBytes) {
+          throw new Error(`File is too large to cache (${formatBytes(downloaded)}); cache cap is ${formatBytes(this.cache.capBytes)}.`);
+        }
+        job.downloadedBytes = downloaded;
+        if (job.totalBytes > 0) job.progress = Math.min(1, downloaded / job.totalBytes);
+        job.lastProgressAt = Date.now();
+        job.downloadSpeed = Math.round(downloaded / Math.max(0.001, (Date.now() - startedAt) / 1000));
+        const now = Date.now();
+        if (now - lastCacheUpdate >= Math.max(250, this.progressIntervalMs)) {
+          lastCacheUpdate = now;
+          this.cache.upsertEntry({
+            id: job.id,
+            sizeBytes: downloaded,
+            status: 'downloading',
+            lastAccessedAt: job.lastAccessedAt,
+          });
+        }
+      };
+
+      const writeChunk = async (chunk) => {
+        if (!writer.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            writer.once('drain', resolve);
+            writer.once('error', reject);
+          });
+        }
+      };
+
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (this.closing || !this.jobs.has(job.id)) {
+            throw new Error('Download cancelled');
+          }
+          const chunk = Buffer.from(value);
+          onChunk(chunk);
+          await writeChunk(chunk);
+        }
+      } else if (typeof response.arrayBuffer === 'function') {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (this.closing || !this.jobs.has(job.id)) {
+          throw new Error('Download cancelled');
+        }
+        onChunk(buffer);
+        await writeChunk(buffer);
+      }
+
+      await new Promise((resolve, reject) => {
+        writer.end((err) => (err ? reject(err) : resolve()));
+        writer.once('error', reject);
+      });
+      writer = null;
+      clearIdle();
+
+      if (this.closing || !this.jobs.has(job.id)) {
+        throw new Error('Download cancelled');
+      }
+
+      fs.renameSync(partPath, finalPath);
+      let finalSize = downloaded;
+      try {
+        finalSize = fs.statSync(finalPath).size;
+      } catch {
+        // keep downloaded count
+      }
+
+      job.status = 'ready';
+      job.progress = 1;
+      job.downloadedBytes = finalSize;
+      job.totalBytes = finalSize;
+      job.downloadSpeed = 0;
+      job.etaSeconds = 0;
+      job.error = null;
+      job.lastAccessedAt = Date.now();
+      job.finalized = true;
+
+      this.cache.upsertEntry({
+        id: job.id,
+        kind: 'direct',
+        sourceUrl: job.sourceUrl,
+        infoHash: '',
+        fileIdx: null,
+        relativeFilePath: job.relativeFilePath,
+        filename: job.filename,
+        title: job.title,
+        poster: job.poster,
+        type: job.type,
+        imdbId: job.imdbId,
+        season: job.season,
+        episode: job.episode,
+        sizeBytes: finalSize,
+        status: 'ready',
+        error: null,
+        lastAccessedAt: job.lastAccessedAt,
+      });
+      this.cache.refreshUsedBytes();
+      this.cache.saveSync();
+      this._notifyJobWaiters(job);
+    } catch (err) {
+      clearIdle();
+      cleanupPartial();
+      if (this.closing || !this.jobs.has(job.id)) {
+        this._notifyJobWaiters(job);
+        return;
+      }
+      if (idleTimedOut) {
+        const seconds = Math.max(1, Math.round(this.stallTimeoutMs / 1000));
+        this._failJob(job, `Download stalled: no data received for ${seconds}s.`);
+      } else {
+        this._failJob(job, err?.message || 'Direct download failed');
+      }
+      this.cache.refreshUsedBytes();
+    } finally {
+      clearIdle();
+      job.abortController = null;
+    }
+  }
+
   _attachTorrent(job, torrent) {
     job.torrent = torrent;
 
@@ -941,6 +1412,7 @@ export class LeecherManager {
       // Select only the target file (WebTorrent prioritizes sequential streaming)
       if (typeof targetFile.select === 'function') targetFile.select();
 
+      this._notifyJobWaiters(job);
       this._syncJobProgress(job);
       if (!job.finalized && !job.progressTimer) {
         job.progressTimer = setInterval(() => this._syncJobProgress(job), this.progressIntervalMs);
@@ -1072,6 +1544,20 @@ export class LeecherManager {
       return;
     }
 
+    // 1b. Direct-URL download still in progress: ask the client to retry
+    if (job?.kind === 'direct' && (job.status === 'downloading' || job.status === 'resolving')) {
+      res.status(202);
+      res.setHeader('Retry-After', '2');
+      res.json({
+        status: job.status,
+        progress: Number((job.progress || 0).toFixed(4)),
+        downloadedBytes: Math.max(0, Math.floor(job.downloadedBytes || 0)),
+        totalBytes: Math.max(0, Math.floor(job.totalBytes || 0)),
+        message: 'Downloading file into cache...',
+      });
+      return;
+    }
+
     // 2. If still downloading and target WebTorrent file is available, stream progressively
     if (job?.status === 'downloading' && job.targetFile) {
       const file = job.targetFile;
@@ -1176,8 +1662,16 @@ export class LeecherManager {
     const job = this.jobs.get(id);
     if (job) {
       this._clearTimers(job);
+      if (job.abortController) {
+        try {
+          job.abortController.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }
       this.jobs.delete(id);
       this._destroyTorrent(job, { destroyStore: false });
+      this._notifyJobWaiters(job);
     }
     this.cache.removeEntry(id);
     this.cache.saveSync();
@@ -1189,6 +1683,13 @@ export class LeecherManager {
     const clients = new Set();
     for (const job of this.jobs.values()) {
       this._clearTimers(job);
+      if (job.abortController) {
+        try {
+          job.abortController.abort();
+        } catch {
+          // ignore abort errors
+        }
+      }
       if (job.client) {
         clients.add(job.client);
         job.client = null;
@@ -1196,6 +1697,7 @@ export class LeecherManager {
       if (job.torrent) {
         this._destroyTorrent(job, { destroyStore: false, destroyClient: false });
       }
+      this._notifyJobWaiters(job);
     }
     for (const client of this.clients) {
       clients.add(client);

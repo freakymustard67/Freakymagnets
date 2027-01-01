@@ -160,6 +160,12 @@ const el = {
   magnetFormError: document.getElementById('magnetFormError'),
   magnetSubmitBtn: document.getElementById('magnetSubmitBtn'),
 
+  stremioAddonBtn: document.getElementById('stremioAddonBtn'),
+  stremioModal: document.getElementById('stremioModal'),
+  stremioTokenInput: document.getElementById('stremioTokenInput'),
+  stremioManifestUrl: document.getElementById('stremioManifestUrl'),
+  stremioCopyManifestBtn: document.getElementById('stremioCopyManifestBtn'),
+
   playerModal: document.getElementById('playerModal'),
   playerModalTitle: document.getElementById('playerModalTitle'),
   playerModalFilename: document.getElementById('playerModalFilename'),
@@ -318,8 +324,18 @@ function qualityScore(stream) {
 // API & Clipboard & Toasts
 // ---------------------------------------------------------------------------
 
+function getStoredAccessToken() {
+  try {
+    return (localStorage.getItem('freakymagnets.accessToken') || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 async function apiFetch(url, options = {}) {
   const headers = { ...(options.headers || {}) };
+  const token = getStoredAccessToken();
+  if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
   if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     options = { ...options, body: JSON.stringify(options.body) };
@@ -387,7 +403,7 @@ function closeModal(modalEl) {
   if (modalEl === el.detailModal) {
     state.detailOpen = false;
   }
-  const anyOpen = [el.detailModal, el.magnetModal, el.playerModal, el.confirmModal].some((m) => !m.hidden);
+  const anyOpen = [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal].some((m) => !m.hidden);
   if (!anyOpen) {
     document.body.classList.remove('modal-open');
   }
@@ -1509,6 +1525,39 @@ function connectEvents() {
 }
 
 // ---------------------------------------------------------------------------
+// Stremio Addon Modal
+// ---------------------------------------------------------------------------
+
+function buildStremioManifestUrl() {
+  const token = (el.stremioTokenInput.value || '').trim();
+  const base = `${window.location.origin}/stremio`;
+  return token ? `${base}/${encodeURIComponent(token)}/manifest.json` : `${base}/manifest.json`;
+}
+
+function updateStremioManifestUrl() {
+  el.stremioManifestUrl.value = buildStremioManifestUrl();
+}
+
+function openStremioModal() {
+  const saved = getStoredAccessToken();
+  if (saved && !el.stremioTokenInput.value) el.stremioTokenInput.value = saved;
+  updateStremioManifestUrl();
+  openModal(el.stremioModal);
+  setTimeout(() => el.stremioCopyManifestBtn.focus(), 60);
+}
+
+function handleStremioTokenInput() {
+  const token = (el.stremioTokenInput.value || '').trim();
+  try {
+    if (token) localStorage.setItem('freakymagnets.accessToken', token);
+    else localStorage.removeItem('freakymagnets.accessToken');
+  } catch {
+    // ignore storage failures
+  }
+  updateStremioManifestUrl();
+}
+
+// ---------------------------------------------------------------------------
 // Paste Magnet Modal
 // ---------------------------------------------------------------------------
 
@@ -1529,18 +1578,20 @@ async function handleMagnetSubmit(evt) {
 
   const isMagnet = /^magnet:\?/i.test(raw);
   const isHash = /^[a-f0-9]{40}$/i.test(raw) || /^[a-z2-7]{32}$/i.test(raw);
+  const isDirectUrl = /^https?:\/\//i.test(raw);
 
-  if (!isMagnet && !isHash) {
+  if (!isMagnet && !isHash && !isDirectUrl) {
     el.magnetFormError.hidden = false;
-    el.magnetFormError.textContent = 'Please paste a valid magnet:?xt=… URI or a 40-character infoHash.';
+    el.magnetFormError.textContent = 'Please paste a magnet:?xt=… URI, a 40-character infoHash, or a direct http(s) link.';
     return;
   }
 
   const payload = {};
   if (isMagnet) payload.magnet = raw;
+  else if (isDirectUrl) payload.url = raw;
   else payload.infoHash = raw.toLowerCase();
   if (title) payload.title = title;
-  if (fileIdxRaw !== '') {
+  if (fileIdxRaw !== '' && !isDirectUrl) {
     const idx = Number.parseInt(fileIdxRaw, 10);
     if (Number.isFinite(idx) && idx >= 0) payload.fileIdx = idx;
   }
@@ -1552,7 +1603,7 @@ async function handleMagnetSubmit(evt) {
     const data = await apiFetch('/api/leech', { method: 'POST', body: payload });
     if (data.job) upsertJob(data.job);
     closeModal(el.magnetModal);
-    showToast('Magnet added to download queue.', 'success');
+    showToast(isDirectUrl ? 'Direct link added — downloading into cache.' : 'Magnet added to download queue.', 'success');
     switchNav('downloads');
     renderBadges();
     renderDownloads();
@@ -1644,6 +1695,14 @@ function bindEvents() {
   el.pasteMagnetBtn.addEventListener('click', openMagnetModal);
   el.downloadsPasteMagnetBtn.addEventListener('click', openMagnetModal);
   el.magnetForm.addEventListener('submit', handleMagnetSubmit);
+
+  // Stremio addon modal
+  el.stremioAddonBtn.addEventListener('click', openStremioModal);
+  el.stremioTokenInput.addEventListener('input', handleStremioTokenInput);
+  el.stremioCopyManifestBtn.addEventListener('click', () => {
+    updateStremioManifestUrl();
+    copyText(el.stremioManifestUrl.value, 'Stremio manifest URL copied!');
+  });
 
   // Refresh & Purge
   el.refreshJobsBtn.addEventListener('click', async () => {
@@ -1791,7 +1850,7 @@ function bindEvents() {
     });
   });
 
-  for (const modal of [el.detailModal, el.magnetModal, el.playerModal, el.confirmModal]) {
+  for (const modal of [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal]) {
     modal.addEventListener('click', (evt) => {
       if (evt.target === modal) {
         if (modal === el.confirmModal) resolveConfirm(false);
@@ -1805,6 +1864,7 @@ function bindEvents() {
     if (evt.key !== 'Escape') return;
     if (!el.confirmModal.hidden) return resolveConfirm(false);
     if (!el.playerModal.hidden) return closeModal(el.playerModal);
+    if (!el.stremioModal.hidden) return closeModal(el.stremioModal);
     if (!el.magnetModal.hidden) return closeModal(el.magnetModal);
     if (!el.detailModal.hidden) return closeModal(el.detailModal);
   });

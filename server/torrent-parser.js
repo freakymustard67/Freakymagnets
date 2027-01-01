@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -20,7 +21,7 @@ export const DEFAULT_TRACKERS = Object.freeze([
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const HEX_HASH_RE = /^[a-fA-F0-9]{40}$/;
 const BASE32_HASH_RE = /^[A-Za-z2-7]{32}$/;
-const JOB_ID_RE = /^[a-f0-9]{40}-(?:auto|\d+)$/;
+const JOB_ID_RE = /^(?:[a-f0-9]{40}-(?:auto|\d+)|d-[a-f0-9]{40})$/;
 
 const MIME_MAP = Object.freeze({
   '.mp4': 'video/mp4',
@@ -239,6 +240,37 @@ export function jobIdFor(infoHash, fileIdx = null) {
 
 export function isValidJobId(id) {
   return typeof id === 'string' && JOB_ID_RE.test(id);
+}
+
+/**
+ * Deterministic job ID for a direct HTTP(S) file URL.
+ */
+export function directJobIdFor(url) {
+  const digest = crypto.createHash('sha256').update(String(url || '')).digest('hex').slice(0, 40);
+  return `d-${digest}`;
+}
+
+export function isDirectJobId(id) {
+  return typeof id === 'string' && id.startsWith('d-') && isValidJobId(id);
+}
+
+/**
+ * Validate a direct download URL: public http(s) only (no credentials, no
+ * loopback/private/link-local/metadata hosts).
+ */
+export function isSafeHttpUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return false;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (!parsed.hostname) return false;
+  return !isPrivateTrackerHost(parsed.hostname);
 }
 
 function toWellFormedString(value) {
@@ -536,26 +568,39 @@ function extractTrackersFromSources(sources) {
   return trackers;
 }
 
+function filenameFromUrl(url) {
+  try {
+    const segment = new URL(url).pathname.split('/').filter(Boolean).pop() || '';
+    return decodeURIComponent(segment);
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Parse a Torrentio or Comet stream entry into a normalized stream object.
- * Returns null if the entry lacks a valid infoHash.
+ * Parse a Stremio stream entry (torrent infoHash or direct HTTP url) into a
+ * normalized stream object. Returns null if neither is present/valid.
  */
-export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
+export function parseStreamEntry(raw, { defaultTitle = '', providerId = '', providerLabel = '' } = {}) {
   if (!raw || typeof raw !== 'object') return null;
 
-  let infoHash;
+  let infoHash = null;
   try {
     infoHash = normalizeInfoHash(raw.infoHash);
   } catch {
-    return null;
+    infoHash = null;
   }
+
+  const candidateUrl = typeof raw.url === 'string' ? raw.url.trim() : '';
+  const directUrl = !infoHash && candidateUrl && isSafeHttpUrl(candidateUrl) ? candidateUrl : null;
+  if (!infoHash && !directUrl) return null;
 
   const rawName = String(raw.name || '');
   const rawTitle = String(raw.title || raw.description || '');
   const combined = `${rawName}\n${rawTitle}`;
 
   const rawFileIdx = raw.fileIdx;
-  const fileIdx = Number.isInteger(rawFileIdx) && rawFileIdx >= 0 ? rawFileIdx : null;
+  const fileIdx = infoHash && Number.isInteger(rawFileIdx) && rawFileIdx >= 0 ? rawFileIdx : null;
 
   const titleLines = rawTitle.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const firstTitleLine = titleLines[0] || defaultTitle || rawName.replace(/\n/g, ' ').trim();
@@ -563,9 +608,18 @@ export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
   const behaviorFilename = raw.behaviorHints?.filename
     ? String(raw.behaviorHints.filename).trim()
     : '';
-  const filename = behaviorFilename
-    ? safeFilename(behaviorFilename)
-    : safeFilename(firstTitleLine, `${infoHash.slice(0, 8)}.mkv`);
+  const urlFilename = directUrl ? filenameFromUrl(directUrl) : '';
+  const fallbackName = directUrl
+    ? (urlFilename || `${directUrl.slice(0, 8)}.mp4`)
+    : `${infoHash.slice(0, 8)}.mkv`;
+  let filename;
+  if (behaviorFilename) {
+    filename = safeFilename(behaviorFilename);
+  } else if (directUrl) {
+    filename = safeFilename(urlFilename || firstTitleLine || fallbackName, fallbackName);
+  } else {
+    filename = safeFilename(firstTitleLine, fallbackName);
+  }
 
   const sizeInfo = (() => {
     if (Number.isFinite(raw.behaviorHints?.videoSize) && raw.behaviorHints.videoSize > 0) {
@@ -587,15 +641,20 @@ export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
   const languages = parseLanguages(combined);
   const extraTrackers = extractTrackersFromSources(raw.sources).filter((t) => isAllowedTrackerUrl(t));
 
-  const magnet = buildMagnet({
-    infoHash,
-    name: behaviorFilename || firstTitleLine || defaultTitle,
-    trackers: extraTrackers,
-  });
+  const magnet = infoHash
+    ? buildMagnet({
+      infoHash,
+      name: behaviorFilename || firstTitleLine || defaultTitle,
+      trackers: extraTrackers,
+    })
+    : '';
 
   return {
+    kind: infoHash ? 'torrent' : 'direct',
     infoHash,
     fileIdx,
+    url: directUrl || '',
+    jobId: infoHash ? jobIdFor(infoHash, fileIdx) : directJobIdFor(directUrl),
     magnet,
     quality,
     hdr,
@@ -604,6 +663,8 @@ export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
     sizeBytes: sizeInfo.sizeBytes,
     sizeLabel: sizeInfo.sizeLabel || (sizeInfo.sizeBytes > 0 ? formatBytes(sizeInfo.sizeBytes) : ''),
     provider,
+    providerId,
+    providerLabel,
     languages,
     filename,
     name: rawName.replace(/\s+/g, ' ').trim(),

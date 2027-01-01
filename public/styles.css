@@ -2115,6 +2115,31 @@ a {
   line-height: 1.55;
 }
 
+.stremio-setup {
+  padding: 20px 24px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.stremio-url-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.stremio-url-row .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.stremio-hint {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
 /* ==========================================================================
    Video Player Modal
    ========================================================================== */

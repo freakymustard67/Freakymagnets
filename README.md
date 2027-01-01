@@ -1,6 +1,6 @@
 # Freakymagnets Backend
 
-Self-hosted ESM Node.js (v24+) backend that turns Cinemeta / Torrentio / Comet streams or raw magnet links into direct HTTP streaming & download URLs with an LRU-managed disk cache.
+Self-hosted ESM Node.js (v24+) backend that turns Cinemeta / Torrentio / Comet / HDHub / DesiFlix streams or raw magnet/direct links into direct HTTP streaming & download URLs with an LRU-managed disk cache, and exposes a Stremio addon mode at `/stremio`.
 
 ## Requirements
 
@@ -31,14 +31,17 @@ All settings are loaded from environment variables (and `.env` if present via No
 | `HOST` | `127.0.0.1` | HTTP bind host; non-loopback binds require `ACCESS_TOKEN` (auto-generated and printed when unset) |
 | `PUBLIC_BASE_URL` | _(derived)_ | Optional override for generated `directUrl` / `downloadUrl` (validated `http(s)` URL) |
 | `ALLOWED_HOSTS` | _(empty)_ | Optional comma-separated allowed host[:port] values for generated links |
-| `ACCESS_TOKEN` | _(empty)_ | Bearer auth for `/api/*` (except `/api/health`) and `/dl/*`; `?token=` is accepted only on `GET`/`HEAD` `/dl/*` and `/api/events` (SSE) |
+| `ACCESS_TOKEN` | _(empty)_ | Bearer auth for `/api/*` (except `/api/health`) and `/dl/*`; `?token=` is accepted only on `GET`/`HEAD` `/dl/*`, `/api/events` (SSE), and `/stremio/*`; `/stremio/<ACCESS_TOKEN>/...` token-scoped paths are also accepted |
 | `CACHE_DIR` | `./data/cache` | Absolute or relative cache directory |
 | `CACHE_CAP_GB` / `CACHE_CAP_BYTES` | _(auto)_ | Explicit cache cap; clamped to `<= max(2 GiB, free - 4 GiB)` unless `CACHE_CAP_FORCE=1` |
 | `CACHE_CAP_FORCE` | `0` | Bypass free-disk clamp on explicit cap |
 | `MIN_FREE_DISK_BYTES` | `min(5 GiB, 10% total)` | Minimum free disk space maintained during LRU eviction |
 | `TORRENTIO_BASE_URL` | `https://torrentio.strem.fun` | Primary stream provider |
 | `TORRENTIO_CONFIG` | _(empty)_ | Optional Torrentio config path segment (e.g. `sort=seeders`) |
-| `COMET_BASE_URL` | `https://comet.elfhosted.com` | Fallback stream provider |
+| `COMET_BASE_URL` | `https://comet.elfhosted.com` | Stream provider |
+| `HDHUB_BASE_URL` | `https://hdhub.thevolecitor.qzz.io/<example-config>` | HDHub Stremio addon base (includes the config-scoped path segment) |
+| `DESIFLIX_BASE_URL` | `https://manifest.desitvhub.eu.org` | DesiFlix Stremio addon base |
+| `STREMIO_PLAY_WAIT_MS` | `60000` | Max time `/stremio/play/*` waits for a download to become playable |
 | `CINEMETA_BASE_URL` | `https://v3-cinemeta.strem.io` | Catalog & metadata provider |
 | `WEBTORRENT_MAX_CONNS` | `80` | Max peer connections |
 | `WEBTORRENT_DOWNLOAD_LIMIT` | `-1` | Download limit in bytes/sec (`-1` = unlimited) |
@@ -55,7 +58,7 @@ All settings are loaded from environment variables (and `.env` if present via No
 
 Auto cache cap formula: `min(50 GiB, max(2 GiB, freeDiskBytes + existingCacheBytes - 12 GiB))`.
 
-Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (including `POST`/`DELETE` and SSE). Media players that cannot set headers may use `?token=<ACCESS_TOKEN>` on `GET`/`HEAD` `/dl/*`; SSE clients may use either header or `?token=`. Mutating routes ignore query-string tokens. `POST /api/cache/purge` rejects cross-origin `Origin`/`Referer` values. Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and HSTS over HTTPS.
+Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (including `POST`/`DELETE` and SSE). Media players that cannot set headers may use `?token=<ACCESS_TOKEN>` on `GET`/`HEAD` `/dl/*`; SSE clients may use either header or `?token=`. Stremio clients may use `/stremio/<ACCESS_TOKEN>/...` token-scoped paths (or `?token=` / Bearer on `GET`/`HEAD`). Mutating routes ignore query-string tokens. `POST /api/cache/purge` rejects cross-origin `Origin`/`Referer` values. Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and HSTS over HTTPS.
 
 ## API Endpoints
 
@@ -63,7 +66,12 @@ Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (includ
 - `GET /api/catalog/:type/:catalogId?search=&genre=&skip=`
 - `GET /api/meta/:type/:id`
 - `GET /api/streams/:type/:id`
-- `POST /api/leech` (`{ magnet?, infoHash?, fileIdx?, title?, filename?, type?, imdbId?, season?, episode?, poster? }`)
+- `POST /api/leech` (`{ magnet?, infoHash?, url?, fileIdx?, title?, filename?, type?, imdbId?, season?, episode?, poster? }`) — `url` downloads a direct HTTP(S) file into the cache and serves it from `/dl`
+- `GET /stremio/manifest.json` (and `/stremio/<ACCESS_TOKEN>/manifest.json` when auth is on) — Stremio addon manifest
+- `GET /stremio/stream/:type/:id.json` — merged Torrentio/Comet/HDHub/DesiFlix streams, each pointing at a `/stremio/play/...` URL that leeches or downloads into cache and serves `/dl`
+- `GET /stremio/catalog/:type/:catalogId.json` — ready items from the Freakymagnets cache
+- `GET /stremio/meta/:type/:id.json` — Cinemeta metadata proxy
+- `GET /stremio/play/:id/:filename` — starts/reuses the job (torrent via WebTorrent, `url` via direct-URL download intake) and streams the cached file from `/dl`
 - `GET /api/jobs` → `{ jobs, cache }`
 - `GET /api/jobs/:id` → `{ job }`
 - `DELETE /api/jobs/:id` → `{ ok: true, cache }`
@@ -76,10 +84,12 @@ Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (includ
 ## Architecture
 
 - [`server/config.js`](server/config.js) — Environment loading, disk-space detection (`statfsSync` + `df -Pk` fallback), cache cap math.
-- [`server/torrent-parser.js`](server/torrent-parser.js) — Hex/base32 infoHash validation, magnet builder/parser, Torrentio/Comet stream normalization & sorting, safe filenames, MIME map.
+- [`server/torrent-parser.js`](server/torrent-parser.js) — Hex/base32 infoHash validation, magnet builder/parser, torrent & direct-URL stream normalization/sorting, job IDs (`<infoHash>-<fileIdx|auto>` and `d-<sha256>`), SSRF-safe direct URL validation, safe filenames, MIME map.
+- [`server/providers.js`](server/providers.js) — Parallel stream provider registry (Torrentio, Comet, HDHub, DesiFlix) with per-provider base URL config and merge/dedupe.
 - [`server/cache.js`](server/cache.js) — Atomic persistent JSON index (`cache-meta.json`), incremental allocated-byte accounting, LRU eviction, orphan cleanup, 30s maintenance sweep.
-- [`server/upstream.js`](server/upstream.js) — TTL-cached Cinemeta catalog/meta client and Torrentio → Comet stream client with fallback warning.
-- [`server/leecher.js`](server/leecher.js) — Per-job isolated WebTorrent 3 client/torrent lifecycle, metadata/stall timeouts, cap admission, job deduplication, single-file selection, progressive & disk-backed HTTP Range streaming, stream limits, graceful shutdown.
+- [`server/upstream.js`](server/upstream.js) — TTL-cached Cinemeta catalog/meta client and parallel multi-provider stream client (Torrentio, Comet, HDHub, DesiFlix) that tolerates individual provider failures.
+- [`server/leecher.js`](server/leecher.js) — Per-job isolated WebTorrent 3 client/torrent lifecycle, direct-URL download intake into cache, metadata/stall timeouts, cap admission, job deduplication, single-file selection, progressive & disk-backed HTTP Range streaming, stream limits, graceful shutdown.
+- [`server/stremio.js`](server/stremio.js) — Stremio addon protocol routes (manifest, stream, catalog, meta, play) with CORS and token-scoped paths.
 - [`server/sse.js`](server/sse.js) — Shared SSE snapshot hub (single timer, client cap, backpressure drops).
 - [`server/ratelimit.js`](server/ratelimit.js) — In-memory per-IP token-bucket rate limiter.
 - [`server/index.js`](server/index.js) — Express server, token auth, origin guard, SSE endpoint, security headers, static `public/` + SPA fallback.

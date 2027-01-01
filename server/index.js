@@ -7,6 +7,7 @@ import { isLoopbackHost, loadConfig, normalizePublicBaseUrl } from './config.js'
 import { DiskCacheManager } from './cache.js';
 import { UpstreamClient, UpstreamValidationError } from './upstream.js';
 import { LeecherManager } from './leecher.js';
+import { registerStremioRoutes } from './stremio.js';
 import { SseHub } from './sse.js';
 import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
 import { isValidJobId } from './torrent-parser.js';
@@ -196,6 +197,8 @@ export function createApp({
     torrentioBaseUrl: config.torrentioBaseUrl,
     torrentioConfig: config.torrentioConfig,
     cometBaseUrl: config.cometBaseUrl,
+    hdhubBaseUrl: config.hdhubBaseUrl,
+    desiflixBaseUrl: config.desiflixBaseUrl,
     fetchImpl,
   });
 
@@ -212,6 +215,7 @@ export function createApp({
     maxConcurrentStreams: config.maxConcurrentStreams ?? 16,
     streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? 120_000,
     webTorrentFactory,
+    fetchImpl,
   }).init();
 
   const sseHub = new SseHub({
@@ -370,19 +374,22 @@ export function createApp({
         res.status(400).json({ error: 'Request body must be a JSON object' });
         return;
       }
-      if (!body.magnet && !body.infoHash) {
-        res.status(400).json({ error: 'Provide either "magnet" or "infoHash"' });
+      if (!body.magnet && !body.infoHash && !body.url) {
+        res.status(400).json({ error: 'Provide "magnet", "infoHash", or "url"' });
         return;
       }
 
       const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl, { allowedHosts: config.allowedHosts ?? [] });
-      const { job, reused } = await leecher.startJob(body, baseUrl);
+      const { job, reused } = body.url
+        ? await leecher.startDirectJob(body, baseUrl)
+        : await leecher.startJob(body, baseUrl);
       res.status(reused ? 200 : 202).json({ job, reused });
     } catch (err) {
       if (
         err.statusCode === 400 ||
         err.message?.includes('Invalid magnet') ||
         err.message?.includes('Invalid infoHash') ||
+        err.message?.includes('Invalid URL') ||
         err.message?.includes('Invalid fileIdx') ||
         err.message?.includes('required')
       ) {
@@ -487,6 +494,17 @@ export function createApp({
 
   app.route('/dl/:id').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
   app.route('/dl/:id/:filename').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
+
+  // Stremio addon protocol (manifest, stream, catalog, meta, play)
+  registerStremioRoutes(app, {
+    config,
+    upstream,
+    leecher,
+    deriveBaseUrl: (req) => derivePublicBaseUrl(req, config.publicBaseUrl, { allowedHosts: config.allowedHosts ?? [] }),
+    apiLimiter,
+    dlLimiter,
+    streamConcurrencyMiddleware,
+  });
 
   // Unknown API / DL routes return JSON 404 (never SPA index.html)
   app.use('/api', (_req, res) => {

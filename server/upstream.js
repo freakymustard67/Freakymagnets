@@ -1,4 +1,5 @@
 import { parseStreamEntry, sortStreams } from './torrent-parser.js';
+import { buildProviders, mergeProviderStreams, providerStreamUrl } from './providers.js';
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const META_TTL_MS = 10 * 60 * 1000;
@@ -58,6 +59,8 @@ export class UpstreamClient {
     torrentioBaseUrl,
     torrentioConfig = '',
     cometBaseUrl,
+    hdhubBaseUrl = '',
+    desiflixBaseUrl = '',
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = globalThis.fetch,
   }) {
@@ -65,8 +68,17 @@ export class UpstreamClient {
     this.torrentioBaseUrl = String(torrentioBaseUrl || '').replace(/\/+$/, '');
     this.torrentioConfig = String(torrentioConfig || '').trim().replace(/^\/+|\/+$/g, '');
     this.cometBaseUrl = String(cometBaseUrl || '').replace(/\/+$/, '');
+    this.hdhubBaseUrl = String(hdhubBaseUrl || '').replace(/\/+$/, '');
+    this.desiflixBaseUrl = String(desiflixBaseUrl || '').replace(/\/+$/, '');
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
+    this.providers = buildProviders({
+      torrentioBaseUrl: this.torrentioBaseUrl,
+      torrentioConfig: this.torrentioConfig,
+      cometBaseUrl: this.cometBaseUrl,
+      hdhubBaseUrl: this.hdhubBaseUrl,
+      desiflixBaseUrl: this.desiflixBaseUrl,
+    });
 
     this.catalogCache = new TtlCache(300);
     this.metaCache = new TtlCache(400);
@@ -263,8 +275,9 @@ export class UpstreamClient {
   }
 
   /**
-   * Fetch streams from Torrentio first, automatically falling back to Comet
-   * if Torrentio fails (network error, timeout, 429, 5xx) or returns empty on error.
+   * Fetch streams from all configured providers in parallel (Torrentio, Comet,
+   * HDHub, DesiFlix), tolerate individual provider failures, and merge/dedupe
+   * the normalized results.
    */
   async fetchStreams({ type, id } = {}) {
     const validType = this._validateType(type);
@@ -277,71 +290,97 @@ export class UpstreamClient {
     const cached = this.streamsCache.get(cacheKey);
     if (cached) return cached;
 
-    const torrentioPrefix = this.torrentioConfig ? `/${this.torrentioConfig}` : '';
-    const torrentioUrl = `${this.torrentioBaseUrl}${torrentioPrefix}/stream/${validType}/${encodeURIComponent(validId)}.json`;
-    const cometUrl = `${this.cometBaseUrl}/stream/${validType}/${encodeURIComponent(validId)}.json`;
-
-    let source = 'torrentio';
-    let warning = null;
-    let streams = [];
-    let torrentioError = null;
-
-    try {
-      const data = await this._fetchJson(torrentioUrl, this.timeoutMs);
-      const rawStreams = Array.isArray(data?.streams) ? data.streams : [];
-      streams = sortStreams(
-        rawStreams.map((item) => parseStreamEntry(item)).filter(Boolean),
-      );
-    } catch (err) {
-      torrentioError = err;
+    const providers = this.providers || [];
+    if (providers.length === 0) {
+      throw new UpstreamValidationError('No stream providers configured', 502);
     }
 
-    if (torrentioError || streams.length === 0) {
-      try {
-        const fallbackData = await this._fetchJson(cometUrl, this.timeoutMs);
-        const rawFallback = Array.isArray(fallbackData?.streams) ? fallbackData.streams : [];
-        const parsedFallback = sortStreams(
-          rawFallback.map((item) => parseStreamEntry(item)).filter(Boolean),
-        );
+    const settled = await Promise.allSettled(providers.map(async (provider) => {
+      const url = providerStreamUrl(provider, validType, validId);
+      const data = await this._fetchJson(url, this.timeoutMs);
+      const rawStreams = Array.isArray(data?.streams) ? data.streams : [];
+      const streams = rawStreams
+        .map((item) => parseStreamEntry(item, {
+          providerId: provider.id,
+          providerLabel: provider.label,
+        }))
+        .filter(Boolean);
+      return { provider, streams };
+    }));
 
-        if (torrentioError) {
-          source = 'comet';
-          const reason = torrentioError.status
-            ? `HTTP ${torrentioError.status}`
-            : (torrentioError.publicMessage || torrentioError.message);
-          warning = `Torrentio unavailable (${reason}); showing Comet results.`;
-          streams = parsedFallback;
-        } else if (parsedFallback.length > 0) {
-          source = 'comet';
-          warning = 'Torrentio returned no streams; showing Comet fallback results.';
-          streams = parsedFallback;
-        }
-      } catch (cometErr) {
-        if (torrentioError) {
-          const combined = new Error(`Both Torrentio and Comet failed: ${torrentioError.message}; ${cometErr.message}`);
-          combined.name = 'UpstreamProviderError';
-          combined.statusCode = 502;
-          combined.publicMessage = 'Both Torrentio and Comet failed';
-          combined.detail = {
-            providers: [
-              {
-                provider: 'torrentio',
-                status: Number.isInteger(torrentioError.upstreamStatus) ? torrentioError.upstreamStatus : null,
-                statusCode: Number.isInteger(torrentioError.statusCode) ? torrentioError.statusCode : 502,
-                message: torrentioError.publicMessage || torrentioError.message,
-              },
-              {
-                provider: 'comet',
-                status: Number.isInteger(cometErr.upstreamStatus) ? cometErr.upstreamStatus : null,
-                statusCode: Number.isInteger(cometErr.statusCode) ? cometErr.statusCode : 502,
-                message: cometErr.publicMessage || cometErr.message,
-              },
-            ],
-          };
-          throw combined;
-        }
-        // Torrentio succeeded with empty list; ignore Comet failure
+    const providerResults = [];
+    const successfulEntries = [];
+    const failures = [];
+
+    settled.forEach((outcome, index) => {
+      const provider = providers[index];
+      if (outcome.status === 'fulfilled') {
+        const { streams } = outcome.value;
+        providerResults.push({
+          provider: provider.id,
+          id: provider.id,
+          label: provider.label,
+          ok: true,
+          count: streams.length,
+          error: null,
+        });
+        successfulEntries.push({ provider, streams });
+      } else {
+        const error = outcome.reason || new Error('Unknown error');
+        const status = Number.isInteger(error.upstreamStatus) ? error.upstreamStatus : null;
+        const statusCode = Number.isInteger(error.statusCode) ? error.statusCode : 502;
+        const message = error.publicMessage || error.message || 'request failed';
+        const reason = status ? `HTTP ${status}` : message;
+        providerResults.push({
+          provider: provider.id,
+          id: provider.id,
+          label: provider.label,
+          ok: false,
+          count: 0,
+          error: reason,
+          status,
+          statusCode,
+          message,
+        });
+        failures.push({ provider, error, reason, status, statusCode, message });
       }
+    });
+
+    if (successfulEntries.length === 0) {
+      const ids = failures.map((f) => f.provider.id);
+      const onlyTorrentioAndComet = ids.length === 2 && ids.includes('torrentio') && ids.includes('comet');
+      const combined = new Error(
+        `All stream providers failed: ${failures.map((f) => `${f.provider.label} (${f.reason})`).join('; ')}`,
+      );
+      combined.name = 'UpstreamProviderError';
+      combined.statusCode = 502;
+      combined.publicMessage = onlyTorrentioAndComet
+        ? 'Both Torrentio and Comet failed'
+        : 'All stream providers failed';
+      combined.detail = {
+        providers: failures.map((f) => ({
+          provider: f.provider.id,
+          status: f.status,
+          statusCode: f.statusCode,
+          message: f.message,
+        })),
+      };
+      throw combined;
+    }
+
+    const streams = sortStreams(mergeProviderStreams(successfulEntries));
+    const contributing = successfulEntries.filter((entry) => entry.streams.length > 0);
+
+    let source;
+    if (contributing.length === 1) source = contributing[0].provider.id;
+    else if (contributing.length > 1) source = 'merged';
+    else source = successfulEntries.length === 1 ? successfulEntries[0].provider.id : 'merged';
+
+    let warning = null;
+    if (failures.length > 0) {
+      const failedText = failures.map((f) => `${f.provider.label} unavailable (${f.reason})`).join('; ');
+      const okLabels = contributing.map((entry) => entry.provider.label);
+      warning = `${failedText}; showing results from ${okLabels.length > 0 ? okLabels.join(', ') : 'remaining providers'}.`;
     }
 
     const result = {
@@ -349,6 +388,7 @@ export class UpstreamClient {
       id: validId,
       source,
       warning,
+      providers: providerResults,
       count: streams.length,
       streams,
     };

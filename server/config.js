@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { DEFAULT_DESIFLIX_BASE_URL, DEFAULT_HDHUB_BASE_URL } from './providers.js';
 
 export const GiB = 1024 ** 3;
 export const MiB = 1024 ** 2;
@@ -317,7 +318,10 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     torrentioBaseUrl: stripTrailingSlash(env.TORRENTIO_BASE_URL || 'https://torrentio.strem.fun'),
     torrentioConfig: String(env.TORRENTIO_CONFIG || '').trim().replace(/^\/+|\/+$/g, ''),
     cometBaseUrl: stripTrailingSlash(env.COMET_BASE_URL || 'https://comet.elfhosted.com'),
+    hdhubBaseUrl: stripTrailingSlash(env.HDHUB_BASE_URL || DEFAULT_HDHUB_BASE_URL),
+    desiflixBaseUrl: stripTrailingSlash(env.DESIFLIX_BASE_URL || DEFAULT_DESIFLIX_BASE_URL),
     cinemetaBaseUrl: stripTrailingSlash(env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io'),
+    stremioPlayWaitMs: Math.max(0, parseIntOrDefault(env.STREMIO_PLAY_WAIT_MS, 60000)),
 
     maxConns: Math.max(10, parseIntOrDefault(env.WEBTORRENT_MAX_CONNS, 80)),
     downloadLimit: downloadLimitRaw > 0 ? downloadLimitRaw : -1,
