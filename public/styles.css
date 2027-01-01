@@ -84,6 +84,18 @@ body.modal-open {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 button,
 input,
 select,
@@ -911,6 +923,16 @@ a {
   background: var(--sky);
 }
 
+.live-indicator[data-state='unauthorized'] {
+  color: #fda4af;
+  background: var(--rose-soft);
+  border-color: rgba(244, 63, 94, 0.32);
+}
+
+.live-indicator[data-state='unauthorized'] .live-dot {
+  background: var(--rose);
+}
+
 @keyframes pulseDot {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.85); }
@@ -1371,6 +1393,12 @@ a {
   font-size: 12px;
   color: #bae6fd;
   outline: none;
+}
+
+.direct-link-input:focus-visible {
+  outline: 2px solid rgba(245, 158, 11, 0.65);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 
 .job-actions {
@@ -2020,6 +2048,14 @@ a {
   flex-shrink: 0;
   flex-wrap: wrap;
   justify-content: flex-end;
+}
+
+.streams-more-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 0 6px;
 }
 
 /* ==========================================================================

@@ -18,6 +18,8 @@ const GENRES = [
 ];
 
 const STREAM_FILTERS = ['All', '4K', '1080p', '720p', 'HDR'];
+const STREAM_PAGE_SIZE = 30;
+const TOKEN_STORAGE_KEY = 'freakymagnets.accessToken';
 
 const POSTER_FALLBACK =
   'data:image/svg+xml;charset=utf-8,' +
@@ -66,12 +68,19 @@ const state = {
   jobs: [],
   cache: null,
   jobFilter: 'all', // 'all' | 'active' | 'ready' | 'error'
-  sseState: 'connecting', // 'connecting' | 'live' | 'polling'
+  sseState: 'connecting', // 'connecting' | 'live' | 'polling' | 'unauthorized'
+
+  // Auth / token state
+  authRequired: false,
+  authState: 'unknown', // 'unknown' | 'ok' | 'unauthorized'
+  token: readStoredToken(),
+  rejectedToken: '',
 
   // Detail modal state
   detailOpen: false,
   detailLoading: false,
   detailError: null,
+  detailRequestId: 0,
   activeMeta: null,
   activeSeason: null,
   activeEpisode: null,
@@ -83,6 +92,7 @@ const state = {
   streamsRequestId: 0,
   streamFilter: 'All',
   streamSort: 'best',
+  streamLimit: STREAM_PAGE_SIZE,
 
   // Player modal
   playerJobId: null,
@@ -92,10 +102,11 @@ const state = {
 };
 
 let searchTimer = null;
-let eventSource = null;
+let sseController = null;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let pollTimer = null;
+const modalStack = [];
 
 // ---------------------------------------------------------------------------
 // DOM References
@@ -105,6 +116,7 @@ const el = {
   brandBtn: document.getElementById('brandBtn'),
   searchInput: document.getElementById('searchInput'),
   searchClearBtn: document.getElementById('searchClearBtn'),
+  tokenBtn: document.getElementById('tokenBtn'),
   pasteMagnetBtn: document.getElementById('pasteMagnetBtn'),
   downloadsPasteMagnetBtn: document.getElementById('downloadsPasteMagnetBtn'),
   cachePillBtn: document.getElementById('cachePillBtn'),
@@ -182,6 +194,16 @@ const el = {
   confirmCancelBtn: document.getElementById('confirmCancelBtn'),
   confirmAcceptBtn: document.getElementById('confirmAcceptBtn'),
 
+  tokenModal: document.getElementById('tokenModal'),
+  tokenModalTitle: document.getElementById('tokenModalTitle'),
+  tokenModalSubtitle: document.getElementById('tokenModalSubtitle'),
+  tokenForm: document.getElementById('tokenForm'),
+  tokenInput: document.getElementById('tokenInput'),
+  tokenFormError: document.getElementById('tokenFormError'),
+  tokenSubmitBtn: document.getElementById('tokenSubmitBtn'),
+  tokenCancelBtn: document.getElementById('tokenCancelBtn'),
+  tokenCloseBtn: document.getElementById('tokenCloseBtn'),
+
   toastStack: document.getElementById('toastStack'),
 };
 
@@ -196,6 +218,57 @@ function esc(value) {
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
+}
+
+function readStoredToken() {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function storeToken(token) {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // storage unavailable (private mode / blocked) — token stays in memory only
+  }
+}
+
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
+  if (state.token) headers.Authorization = `Bearer ${state.token}`;
+  return headers;
+}
+
+function setText(node, value) {
+  if (!node) return;
+  const next = value == null ? '' : String(value);
+  if (node.textContent !== next) node.textContent = next;
+}
+
+function setClass(node, className) {
+  if (node && node.className !== className) node.className = className;
+}
+
+function setHidden(node, hidden) {
+  if (!node) return;
+  const next = Boolean(hidden);
+  if (node.hidden !== next) node.hidden = next;
+}
+
+function setStyleWidth(node, width) {
+  if (!node) return;
+  if (node.dataset.width === width) return;
+  node.dataset.width = width;
+  node.style.width = width;
+}
+
+function setAttr(node, name, value) {
+  if (!node) return;
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
 }
 
 function safeUrl(raw, fallback = '') {
@@ -225,6 +298,39 @@ function absoluteUrl(raw) {
     // ignore
   }
   return '';
+}
+
+function withToken(rawUrl) {
+  const href = absoluteUrl(rawUrl);
+  if (!href) return '';
+  if (!state.token) return href;
+  try {
+    const parsed = new URL(href, window.location.origin);
+    if (parsed.pathname !== '/dl' && !parsed.pathname.startsWith('/dl/')) return parsed.href;
+    parsed.searchParams.set('token', state.token);
+    return parsed.href;
+  } catch {
+    return href;
+  }
+}
+
+function jobDirectLink(job) {
+  return job ? withToken(job.directUrl) : '';
+}
+
+function jobDownloadLink(job) {
+  if (!job) return '';
+  const explicit = withToken(job.downloadUrl);
+  if (explicit) return explicit;
+  const direct = withToken(job.directUrl);
+  if (!direct) return '';
+  try {
+    const parsed = new URL(direct, window.location.origin);
+    parsed.searchParams.set('download', '1');
+    return parsed.href;
+  } catch {
+    return `${direct}${direct.includes('?') ? '&' : '?'}download=1`;
+  }
 }
 
 function formatBytes(bytes) {
@@ -324,28 +430,30 @@ function qualityScore(stream) {
 // API & Clipboard & Toasts
 // ---------------------------------------------------------------------------
 
-function getStoredAccessToken() {
-  try {
-    return (localStorage.getItem('freakymagnets.accessToken') || '').trim();
-  } catch {
-    return '';
-  }
-}
-
 async function apiFetch(url, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  const token = getStoredAccessToken();
-  if (token && !headers.Authorization) headers.Authorization = `Bearer ${token}`;
-  if (options.body && typeof options.body === 'object' && !(options.body instanceof FormData)) {
+  const { skipAuthHandling = false, ...rest } = options;
+  const headers = authHeaders(rest.headers || {});
+  let fetchOptions = { ...rest, headers };
+  if (rest.body && typeof rest.body === 'object' && !(rest.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
-    options = { ...options, body: JSON.stringify(options.body) };
+    fetchOptions = { ...fetchOptions, body: JSON.stringify(rest.body) };
   }
-  const res = await fetch(url, { ...options, headers });
+  const res = await fetch(url, fetchOptions);
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json().catch(() => ({})) : await res.text();
+  if (res.status === 401) {
+    const message = (data && typeof data === 'object' && (data.error || data.message)) || 'Unauthorized: valid access token required';
+    if (!skipAuthHandling) handleUnauthorized();
+    const err = new Error(message);
+    err.status = 401;
+    err.unauthorized = true;
+    throw err;
+  }
   if (!res.ok) {
     const message = (data && typeof data === 'object' && (data.error || data.message)) || `Request failed (${res.status})`;
-    throw new Error(message);
+    const err = new Error(message);
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -386,12 +494,83 @@ function showToast(message, variant = 'info') {
   }, 3400);
 }
 
-function openModal(modalEl) {
-  modalEl.hidden = false;
-  document.body.classList.add('modal-open');
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'video[controls]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (node) => !node.hidden && !node.closest('[hidden]') && node.getClientRects().length > 0
+  );
 }
 
-function closeModal(modalEl) {
+function topModal() {
+  return modalStack.length > 0 ? modalStack[modalStack.length - 1].modal : null;
+}
+
+function syncModalEnvironment() {
+  const top = topModal();
+  for (const child of Array.from(document.body.children)) {
+    if (child === el.toastStack) {
+      if (child.inert) child.inert = false;
+      continue;
+    }
+    const shouldInert = Boolean(top) && child !== top;
+    if (child.inert !== shouldInert) child.inert = shouldInert;
+  }
+  document.body.classList.toggle('modal-open', Boolean(top));
+}
+
+function focusInitialInModal(modalEl, preferred = null) {
+  let target = preferred;
+  if (typeof target === 'string') target = modalEl.querySelector(target);
+  if (!target) target = modalEl.querySelector('[data-modal-initial-focus]');
+  if (!target) {
+    const focusables = getFocusableElements(modalEl);
+    target = focusables[0] || modalEl.querySelector('.modal-panel') || modalEl;
+  }
+  if (target === modalEl && !modalEl.hasAttribute('tabindex')) modalEl.setAttribute('tabindex', '-1');
+  if (target && typeof target.focus === 'function') {
+    try {
+      target.focus({ preventScroll: false });
+    } catch {
+      target.focus();
+    }
+  }
+}
+
+function openModal(modalEl, options = {}) {
+  const existing = modalStack.find((entry) => entry.modal === modalEl);
+  if (existing) {
+    if (options.dismissible !== undefined) existing.dismissible = options.dismissible !== false;
+    modalEl.hidden = false;
+    syncModalEnvironment();
+    if (!modalEl.contains(document.activeElement)) focusInitialInModal(modalEl, options.focus || null);
+    return;
+  }
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  modalStack.push({ modal: modalEl, opener, dismissible: options.dismissible !== false });
+  modalEl.hidden = false;
+  syncModalEnvironment();
+  focusInitialInModal(modalEl, options.focus || null);
+}
+
+function closeModal(modalEl, { force = false } = {}) {
+  const idx = modalStack.findIndex((entry) => entry.modal === modalEl);
+  if (idx === -1) {
+    modalEl.hidden = true;
+    return;
+  }
+  const entry = modalStack[idx];
+  if (entry.dismissible === false && !force) return;
+  modalStack.splice(idx, 1);
   modalEl.hidden = true;
   if (modalEl === el.playerModal) {
     el.playerVideo.pause();
@@ -402,10 +581,58 @@ function closeModal(modalEl) {
   }
   if (modalEl === el.detailModal) {
     state.detailOpen = false;
+    state.detailLoading = false;
+    state.streamsLoading = false;
+    state.detailRequestId += 1;
+    state.streamsRequestId += 1;
   }
-  const anyOpen = [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal].some((m) => !m.hidden);
-  if (!anyOpen) {
-    document.body.classList.remove('modal-open');
+  syncModalEnvironment();
+  const opener = entry.opener;
+  if (
+    opener &&
+    opener !== document.body &&
+    opener !== document.documentElement &&
+    opener.isConnected &&
+    typeof opener.focus === 'function' &&
+    !opener.closest('[inert]')
+  ) {
+    try {
+      opener.focus();
+    } catch {
+      // ignore
+    }
+  } else {
+    const top = topModal();
+    if (top) focusInitialInModal(top, null);
+  }
+}
+
+function handleModalTabKey(evt) {
+  const top = topModal();
+  if (!top) return;
+  const focusables = getFocusableElements(top);
+  if (focusables.length === 0) {
+    evt.preventDefault();
+    if (!top.hasAttribute('tabindex')) top.setAttribute('tabindex', '-1');
+    top.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (!top.contains(active)) {
+    evt.preventDefault();
+    first.focus();
+    return;
+  }
+  if (evt.shiftKey) {
+    if (active === first || active === top) {
+      evt.preventDefault();
+      last.focus();
+    }
+  } else if (active === last) {
+    evt.preventDefault();
+    first.focus();
   }
 }
 
@@ -413,7 +640,7 @@ function confirmDialog(title, message, acceptLabel = 'Confirm') {
   el.confirmModalTitle.textContent = title;
   el.confirmModalMessage.textContent = message;
   el.confirmAcceptBtn.textContent = acceptLabel;
-  openModal(el.confirmModal);
+  openModal(el.confirmModal, { focus: el.confirmCancelBtn });
   return new Promise((resolve) => {
     state.confirmResolver = resolve;
   });
@@ -425,6 +652,130 @@ function resolveConfirm(result) {
     const fn = state.confirmResolver;
     state.confirmResolver = null;
     fn(result);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Auth / Token Gate
+// ---------------------------------------------------------------------------
+
+function renderAuthUi() {
+  const showTokenBtn = state.authRequired || Boolean(state.token);
+  setHidden(el.tokenBtn, !showTokenBtn);
+  if (showTokenBtn) {
+    el.tokenBtn.title = state.token ? 'Access token configured — click to change' : 'Access token required — click to enter';
+  }
+}
+
+function setTokenError(message) {
+  if (!el.tokenFormError) return;
+  const text = message || '';
+  setText(el.tokenFormError, text);
+  setHidden(el.tokenFormError, !text);
+}
+
+function setTokenBusy(busy) {
+  if (!el.tokenSubmitBtn) return;
+  el.tokenSubmitBtn.disabled = busy;
+  if (busy) {
+    el.tokenSubmitBtn.innerHTML = `<span class="spinner"></span><span>Checking…</span>`;
+  } else {
+    el.tokenSubmitBtn.innerHTML = `<span>Unlock</span>`;
+  }
+}
+
+function showTokenGate({ required = state.authRequired, message = '' } = {}) {
+  const isRequired = Boolean(required) || state.authState === 'unauthorized';
+  el.tokenModal.dataset.dismissible = isRequired ? '0' : '1';
+  el.tokenModalTitle.textContent = isRequired ? 'Access token required' : 'Access token';
+  el.tokenModalSubtitle.textContent = isRequired
+    ? 'This server is protected with ACCESS_TOKEN. Enter the token to unlock the catalog and download queue.'
+    : 'Set or replace the access token used for this server. Clear the field and submit to stop sending a token.';
+  setHidden(el.tokenCloseBtn, isRequired);
+  setHidden(el.tokenCancelBtn, isRequired);
+  el.tokenInput.value = state.rejectedToken || state.token || '';
+  setTokenError(message);
+  setTokenBusy(false);
+  openModal(el.tokenModal, { focus: el.tokenInput, dismissible: !isRequired });
+  if (el.tokenInput.value) {
+    try {
+      el.tokenInput.select();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function handleUnauthorized() {
+  if (state.authState === 'unauthorized') {
+    if (el.tokenModal.hidden) showTokenGate({ required: true });
+    return;
+  }
+  state.authState = 'unauthorized';
+  const hadToken = Boolean(state.token);
+  if (hadToken) {
+    state.rejectedToken = state.token;
+    state.token = '';
+    storeToken('');
+  }
+  stopLiveUpdates();
+  setSseIndicator('unauthorized');
+  renderAuthUi();
+  renderCache();
+  if (state.view === 'downloads') renderDownloads();
+  showTokenGate({
+    required: true,
+    message: hadToken ? 'The saved access token was rejected. Enter a valid token.' : '',
+  });
+}
+
+async function handleTokenSubmit(evt) {
+  evt.preventDefault();
+  const token = el.tokenInput.value.trim();
+  if (!token) {
+    if (el.tokenModal.dataset.dismissible === '1') {
+      state.token = '';
+      state.rejectedToken = '';
+      storeToken('');
+      closeModal(el.tokenModal, { force: true });
+      renderAuthUi();
+      if (state.authRequired) {
+        handleUnauthorized();
+      } else {
+        showToast('Access token cleared.', 'info');
+      }
+      return;
+    }
+    setTokenError('Enter the access token configured on the server.');
+    el.tokenInput.focus();
+    return;
+  }
+  setTokenError('');
+  setTokenBusy(true);
+  try {
+    const res = await fetch('/api/jobs', {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    });
+    if (res.status === 401) throw new Error('Invalid access token. Check ACCESS_TOKEN on the server and try again.');
+    if (!res.ok) throw new Error(`Server responded with ${res.status}.`);
+    const data = await res.json().catch(() => null);
+    state.token = token;
+    state.rejectedToken = '';
+    state.authState = 'ok';
+    storeToken(token);
+    closeModal(el.tokenModal, { force: true });
+    renderAuthUi();
+    showToast('Access token accepted.', 'success');
+    if (data && Array.isArray(data.jobs)) applyServerState(data);
+    await loadCatalog({ reset: true });
+    if (state.authState === 'unauthorized') return;
+    connectEvents();
+  } catch (err) {
+    setTokenError(err.message || 'Could not validate the access token.');
+    el.tokenInput.focus();
+  } finally {
+    setTokenBusy(false);
   }
 }
 
@@ -574,6 +925,13 @@ async function loadCatalog({ reset = false } = {}) {
     renderCatalogResults();
   } catch (err) {
     if (reqId !== state.catalogRequestId) return;
+    if (err?.unauthorized) {
+      if (reset) {
+        el.catalogGrid.innerHTML = '';
+        el.catalogState.hidden = true;
+      }
+      return;
+    }
     if (reset) {
       state.catalogError = err.message || 'Could not load catalog.';
       el.catalogGrid.innerHTML = '';
@@ -637,6 +995,7 @@ function renderCatalogResults() {
 // ---------------------------------------------------------------------------
 
 async function openTitleDetail(type, id) {
+  const reqId = ++state.detailRequestId;
   state.detailOpen = true;
   state.detailLoading = true;
   state.detailError = null;
@@ -646,11 +1005,14 @@ async function openTitleDetail(type, id) {
   state.streams = [];
   state.streamsSource = null;
   state.streamsWarning = null;
+  state.streamsLoading = true;
   state.streamsError = null;
   state.streamFilter = 'All';
   state.streamSort = 'best';
+  state.streamLimit = STREAM_PAGE_SIZE;
 
   el.detailModalBody.innerHTML = `
+    <h2 class="sr-only" id="detailModalTitle">Title details</h2>
     <div class="inline-loading" style="min-height: 360px">
       <div class="spinner spinner-lg"></div>
       <span>Loading title details…</span>
@@ -662,7 +1024,7 @@ async function openTitleDetail(type, id) {
 
   try {
     const data = await apiFetch(`/api/meta/${encodeURIComponent(type)}/${encodeURIComponent(id)}`);
-    if (!state.detailOpen) return;
+    if (reqId !== state.detailRequestId || !state.detailOpen) return;
     const meta = data.meta || data;
     state.activeMeta = meta;
     state.detailLoading = false;
@@ -684,10 +1046,12 @@ async function openTitleDetail(type, id) {
       loadStreams(meta.type || type, meta.id);
     }
   } catch (err) {
-    if (!state.detailOpen) return;
+    if (reqId !== state.detailRequestId || !state.detailOpen) return;
     state.detailLoading = false;
+    state.streamsLoading = false;
     state.detailError = err.message || 'Failed to load title details.';
     el.detailModalBody.innerHTML = `
+      <h2 class="sr-only" id="detailModalTitle">Title details</h2>
       <div class="inline-loading" style="min-height: 320px">
         <p style="color:#fda4af;margin:0">${esc(state.detailError)}</p>
         <button type="button" class="btn btn-primary" id="retryMetaBtn">Retry</button>
@@ -785,7 +1149,7 @@ function renderDetailModal() {
 
   el.detailModalBody.innerHTML = `
     <div class="detail-hero">
-      ${backdrop ? `<div class="detail-backdrop" style="background-image:url('${esc(backdrop)}')"></div>` : ''}
+      ${backdrop ? `<div class="detail-backdrop"></div>` : ''}
       <div class="detail-backdrop-scrim"></div>
       <div class="detail-hero-content">
         <div class="detail-poster">
@@ -820,52 +1184,64 @@ function renderDetailModal() {
     <div class="detail-sections">
       ${episodesHtml}
       <section class="detail-streams-section" id="detailStreamsSection">
-        ${renderStreamsSectionInner()}
+        ${renderStreamsSectionHtml()}
       </section>
     </div>
   `;
+
+  if (backdrop) {
+    const backdropEl = el.detailModalBody.querySelector('.detail-backdrop');
+    if (backdropEl) {
+      const safeBackdrop = backdrop.replace(/["\\\n\r]/g, (ch) => encodeURIComponent(ch));
+      backdropEl.style.backgroundImage = `url("${safeBackdrop}")`;
+    }
+  }
+  updateStreamsControlsState();
+  renderStreamsListArea();
 }
 
-function getFilteredSortedStreams() {
-  let list = [...state.streams];
+function getFilteredStreamEntries() {
+  const entries = state.streams.map((stream, index) => ({ stream, index }));
+  let list = entries;
   if (state.streamFilter !== 'All') {
-    list = list.filter((s) => {
-      if (state.streamFilter === 'HDR') return Boolean(normalizeHdr(s));
-      return normalizeResolution(s) === state.streamFilter;
+    list = list.filter(({ stream }) => {
+      if (state.streamFilter === 'HDR') return Boolean(normalizeHdr(stream));
+      return normalizeResolution(stream) === state.streamFilter;
     });
   }
   switch (state.streamSort) {
     case 'seeds':
-      list.sort((a, b) => (Number(b.seeders) || 0) - (Number(a.seeders) || 0));
+      list.sort((a, b) => (Number(b.stream.seeders) || 0) - (Number(a.stream.seeders) || 0));
       break;
     case 'largest':
-      list.sort((a, b) => (Number(b.sizeBytes) || 0) - (Number(a.sizeBytes) || 0));
+      list.sort((a, b) => (Number(b.stream.sizeBytes) || 0) - (Number(a.stream.sizeBytes) || 0));
       break;
     case 'smallest':
       list.sort((a, b) => {
-        const av = Number(a.sizeBytes) || Number.MAX_SAFE_INTEGER;
-        const bv = Number(b.sizeBytes) || Number.MAX_SAFE_INTEGER;
+        const av = Number(a.stream.sizeBytes) || Number.MAX_SAFE_INTEGER;
+        const bv = Number(b.stream.sizeBytes) || Number.MAX_SAFE_INTEGER;
         return av - bv;
       });
       break;
     case 'best':
     default:
-      list.sort((a, b) => qualityScore(b) - qualityScore(a));
+      list.sort((a, b) => qualityScore(b.stream) - qualityScore(a.stream));
       break;
   }
   return list;
 }
 
-function renderStreamsSectionInner() {
-  const headingSuffix =
-    state.activeMeta?.type === 'series' && state.activeEpisode
-      ? ` — ${formatEpCode(state.activeEpisode.season, state.activeEpisode.episode)}`
-      : '';
+function streamsHeadingSuffix() {
+  return state.activeMeta?.type === 'series' && state.activeEpisode
+    ? ` — ${formatEpCode(state.activeEpisode.season, state.activeEpisode.episode)}`
+    : '';
+}
 
+function renderStreamsSectionHtml() {
+  const headingSuffix = streamsHeadingSuffix();
   const sourceBadge = state.streamsSource
     ? `<span class="source-badge${state.streamsSource === 'comet' ? ' is-fallback' : ''}">${esc(state.streamsSource === 'comet' ? 'Comet Fallback' : 'Torrentio')}</span>`
     : '';
-
   const warningHtml = state.streamsWarning
     ? `<div class="warning-banner">${esc(state.streamsWarning)}</div>`
     : '';
@@ -895,14 +1271,25 @@ function renderStreamsSectionInner() {
     `;
   }
 
-  const filtered = getFilteredSortedStreams();
+  if (state.streams.length === 0) {
+    return `
+      <div class="section-heading-row">
+        <h3 class="section-title">Streams${esc(headingSuffix)} ${sourceBadge}</h3>
+      </div>
+      ${warningHtml}
+      <div class="state-box" style="margin:12px auto">
+        <h3>No streams available</h3>
+        <p>Torrentio returned no magnet streams for this title yet. You can also paste any magnet manually.</p>
+      </div>
+    `;
+  }
 
   const controlsHtml = `
     <div class="streams-controls">
       <div class="filter-pills">
         ${STREAM_FILTERS.map(
           (f) =>
-            `<button type="button" class="chip${state.streamFilter === f ? ' is-active' : ''}" data-stream-filter="${esc(f)}">${esc(f)}</button>`
+            `<button type="button" class="chip${state.streamFilter === f ? ' is-active' : ''}" data-stream-filter="${esc(f)}" aria-pressed="${state.streamFilter === f}">${esc(f)}</button>`
         ).join('')}
       </div>
       <select class="sort-select" id="streamSortSelect" aria-label="Sort streams">
@@ -914,38 +1301,141 @@ function renderStreamsSectionInner() {
     </div>
   `;
 
-  let listHtml = '';
-  if (state.streams.length === 0) {
-    listHtml = `
-      <div class="state-box" style="margin:12px auto">
-        <h3>No streams available</h3>
-        <p>Torrentio returned no magnet streams for this title yet. You can also paste any magnet manually.</p>
-      </div>
-    `;
-  } else if (filtered.length === 0) {
-    listHtml = `
+  return `
+    <div class="section-heading-row">
+      <h3 class="section-title">Streams${esc(headingSuffix)} ${sourceBadge}</h3>
+      <span class="jobs-count-label" id="streamsCountLabel"></span>
+    </div>
+    ${warningHtml}
+    ${controlsHtml}
+    <div id="streamsListArea"></div>
+  `;
+}
+
+function renderStreamsMoreHtml(total) {
+  if (total <= state.streamLimit) return '';
+  const remaining = total - state.streamLimit;
+  const nextCount = Math.min(STREAM_PAGE_SIZE, remaining);
+  return `
+    <div class="streams-more-wrap" id="streamsMoreWrap">
+      <button type="button" class="btn btn-secondary" id="streamsMoreBtn">Show ${nextCount} more stream${nextCount === 1 ? '' : 's'}</button>
+      <span class="jobs-count-label">Showing ${Math.min(state.streamLimit, total)} of ${total}</span>
+    </div>
+  `;
+}
+
+function renderStreamsListArea({ resetLimit = false } = {}) {
+  const container = document.getElementById('detailStreamsSection');
+  if (!container) return;
+  const area = container.querySelector('#streamsListArea');
+  if (!area) return;
+  if (resetLimit) state.streamLimit = STREAM_PAGE_SIZE;
+  const entries = getFilteredStreamEntries();
+  const countLabel = container.querySelector('#streamsCountLabel');
+  if (countLabel) setText(countLabel, `${entries.length} of ${state.streams.length}`);
+  if (entries.length === 0) {
+    area.innerHTML = `
       <div class="state-box" style="margin:12px auto">
         <h3>No streams match “${esc(state.streamFilter)}”</h3>
         <p>Try switching the quality filter back to All.</p>
         <button type="button" class="btn btn-secondary btn-sm" data-stream-filter="All">Show All Streams</button>
       </div>
     `;
-  } else {
-    listHtml = `<div class="streams-list">${filtered.map((s) => renderStreamCard(s)).join('')}</div>`;
+    return;
   }
-
-  return `
-    <div class="section-heading-row">
-      <h3 class="section-title">Streams${esc(headingSuffix)} ${sourceBadge}</h3>
-      <span class="jobs-count-label">${filtered.length} of ${state.streams.length}</span>
-    </div>
-    ${warningHtml}
-    ${state.streams.length > 0 ? controlsHtml : ''}
-    ${listHtml}
-  `;
+  const visible = entries.slice(0, state.streamLimit);
+  area.innerHTML = `<div class="streams-list" id="streamsList">${visible
+    .map(({ stream, index }) => renderStreamCard(stream, index))
+    .join('')}</div>${renderStreamsMoreHtml(entries.length)}`;
 }
 
-function renderStreamCard(stream) {
+function updateStreamsControlsState() {
+  const container = document.getElementById('detailStreamsSection');
+  if (!container) return;
+  container.querySelectorAll('.filter-pills [data-stream-filter]').forEach((btn) => {
+    const active = btn.dataset.streamFilter === state.streamFilter;
+    btn.classList.toggle('is-active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+  const select = container.querySelector('#streamSortSelect');
+  if (select && select.value !== state.streamSort) select.value = state.streamSort;
+}
+
+function showMoreStreams() {
+  const listEl = document.getElementById('streamsList');
+  if (!listEl) return;
+  const entries = getFilteredStreamEntries();
+  const start = state.streamLimit;
+  const next = entries.slice(start, start + STREAM_PAGE_SIZE);
+  if (next.length === 0) return;
+  listEl.insertAdjacentHTML(
+    'beforeend',
+    next.map(({ stream, index }) => renderStreamCard(stream, index)).join('')
+  );
+  state.streamLimit = start + next.length;
+  const moreHtml = renderStreamsMoreHtml(entries.length);
+  const moreWrap = document.getElementById('streamsMoreWrap');
+  if (moreWrap) {
+    if (moreHtml) moreWrap.outerHTML = moreHtml;
+    else moreWrap.remove();
+  } else if (moreHtml) {
+    listEl.insertAdjacentHTML('afterend', moreHtml);
+  }
+}
+
+function getStreamCardState(stream, origIdx) {
+  const job = findJobForStream(stream);
+  const cardStateClass = job ? (job.status === 'ready' ? 'is-ready' : job.status === 'error' ? '' : 'is-active') : '';
+  let kind = 'idle';
+  let statusText = '';
+  let statusClass = '';
+  let actionsHtml = '';
+  let actionsSig = '';
+
+  if (job && job.status === 'ready') {
+    kind = 'ready';
+    statusText = '● Ready in cache';
+    statusClass = 'is-ready';
+    actionsHtml = `
+      <button type="button" class="btn btn-ready btn-sm" data-stream-play="${esc(job.id)}">Play</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-stream-copy-link="${esc(job.id)}">Copy Link</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Magnet</button>
+    `;
+    actionsSig = `ready|${job.id}|${origIdx}`;
+  } else if (job && (job.status === 'downloading' || job.status === 'resolving')) {
+    kind = 'active';
+    const pct = Math.round((Number(job.progress) || 0) * 100);
+    statusText = job.status === 'resolving' ? '● Resolving metadata…' : `● Downloading ${pct}%`;
+    statusClass = 'is-active';
+    actionsHtml = `
+      <button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Copy Magnet</button>
+    `;
+    actionsSig = `active|${job.id}|${origIdx}`;
+  } else {
+    if (job && job.status === 'error') {
+      kind = 'error';
+      statusText = '● Previous attempt failed';
+      statusClass = 'is-error';
+    }
+    actionsHtml = `
+      <button type="button" class="btn btn-primary btn-sm" data-stream-leech="${origIdx}">Leech &amp; Get Link</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Copy Magnet</button>
+    `;
+    actionsSig = `idle|${origIdx}`;
+  }
+
+  return {
+    cardStateClass,
+    statusText,
+    statusClass,
+    actionsHtml,
+    actionsSig,
+    sig: `${kind}|${job ? job.id : ''}|${statusText}|${actionsSig}`,
+  };
+}
+
+function renderStreamCard(stream, origIdx) {
   const res = normalizeResolution(stream);
   const hdr = normalizeHdr(stream);
   const seeds = Number(stream.seeders);
@@ -955,8 +1445,6 @@ function renderStreamCard(stream) {
   const provider = stream.provider || '';
   const codec = stream.codec || '';
   const subtitle = stream.filename || stream.rawTitle || stream.title || stream.rawName || '';
-  const origIdx = state.streams.indexOf(stream);
-
   const resClass = res === '4K' ? 'spill-4k' : res === '1080p' ? 'spill-1080p' : res === '720p' ? 'spill-720p' : '';
   const seedClass = hasSeeds
     ? seeds >= 50
@@ -965,40 +1453,10 @@ function renderStreamCard(stream) {
         ? 'spill-seeds-mid'
         : 'spill-seeds-low'
     : '';
-
-  const job = findJobForStream(stream);
-  const cardStateClass = job ? (job.status === 'ready' ? 'is-ready' : job.status === 'error' ? '' : 'is-active') : '';
-
-  let inlineStatusHtml = '';
-  let actionsHtml = '';
-
-  if (job && job.status === 'ready') {
-    inlineStatusHtml = `<div class="stream-inline-status is-ready">● Ready in cache</div>`;
-    actionsHtml = `
-      <button type="button" class="btn btn-ready btn-sm" data-stream-play="${esc(job.id)}">Play</button>
-      <button type="button" class="btn btn-secondary btn-sm" data-stream-copy-link="${esc(job.id)}">Copy Link</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Magnet</button>
-    `;
-  } else if (job && (job.status === 'downloading' || job.status === 'resolving')) {
-    const pct = Math.round((Number(job.progress) || 0) * 100);
-    const label = job.status === 'resolving' ? 'Resolving metadata…' : `Downloading ${pct}%`;
-    inlineStatusHtml = `<div class="stream-inline-status is-active">● ${esc(label)}</div>`;
-    actionsHtml = `
-      <button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Copy Magnet</button>
-    `;
-  } else {
-    if (job && job.status === 'error') {
-      inlineStatusHtml = `<div class="stream-inline-status is-error">● Previous attempt failed</div>`;
-    }
-    actionsHtml = `
-      <button type="button" class="btn btn-primary btn-sm" data-stream-leech="${origIdx}">Leech &amp; Get Link</button>
-      <button type="button" class="btn btn-ghost btn-sm" data-stream-copy-magnet="${origIdx}">Copy Magnet</button>
-    `;
-  }
+  const st = getStreamCardState(stream, origIdx);
 
   return `
-    <div class="stream-card ${cardStateClass}" data-stream-key="${esc(jobStreamKey(stream.infoHash, stream.fileIdx))}">
+    <div class="stream-card${st.cardStateClass ? ` ${st.cardStateClass}` : ''}" data-stream-key="${esc(jobStreamKey(stream.infoHash, stream.fileIdx))}" data-stream-index="${origIdx}" data-stream-sig="${esc(st.sig)}" data-stream-actions-sig="${esc(st.actionsSig)}">
       <div class="stream-info">
         <div class="stream-pills">
           ${res ? `<span class="spill ${resClass}">${esc(res)}</span>` : ''}
@@ -1010,19 +1468,52 @@ function renderStreamCard(stream) {
           ${languages ? `<span class="spill">${esc(languages)}</span>` : ''}
         </div>
         ${subtitle ? `<p class="stream-filename">${esc(subtitle)}</p>` : ''}
-        ${inlineStatusHtml}
+        <div class="stream-inline-status${st.statusText ? ` ${st.statusClass}` : ''}"${st.statusText ? '' : ' hidden'}>${esc(st.statusText)}</div>
       </div>
-      <div class="stream-actions">
-        ${actionsHtml}
-      </div>
+      <div class="stream-actions">${st.actionsHtml}</div>
     </div>
   `;
+}
+
+function patchStreamCard(card, stream, origIdx) {
+  const st = getStreamCardState(stream, origIdx);
+  if (card.dataset.streamSig === st.sig) return;
+  const cardClass = `stream-card${st.cardStateClass ? ` ${st.cardStateClass}` : ''}`;
+  if (card.className !== cardClass) card.className = cardClass;
+  const statusEl = card.querySelector('.stream-inline-status');
+  if (statusEl) {
+    setText(statusEl, st.statusText);
+    setClass(statusEl, `stream-inline-status${st.statusText ? ` ${st.statusClass}` : ''}`);
+    setHidden(statusEl, !st.statusText);
+  }
+  if (card.dataset.streamActionsSig !== st.actionsSig) {
+    const actionsEl = card.querySelector('.stream-actions');
+    if (actionsEl) actionsEl.innerHTML = st.actionsHtml;
+    card.dataset.streamActionsSig = st.actionsSig;
+  }
+  card.dataset.streamSig = st.sig;
+}
+
+function patchStreamsFromJobs() {
+  if (!state.detailOpen || state.streamsLoading || state.streams.length === 0) return;
+  const listEl = document.getElementById('streamsList');
+  if (!listEl) return;
+  for (const card of Array.from(listEl.children)) {
+    if (!card.classList.contains('stream-card')) continue;
+    const idx = Number(card.dataset.streamIndex);
+    if (!Number.isInteger(idx)) continue;
+    const stream = state.streams[idx];
+    if (!stream) continue;
+    patchStreamCard(card, stream, idx);
+  }
 }
 
 function updateStreamsSectionDOM() {
   const container = document.getElementById('detailStreamsSection');
   if (!container) return;
-  container.innerHTML = renderStreamsSectionInner();
+  container.innerHTML = renderStreamsSectionHtml();
+  updateStreamsControlsState();
+  renderStreamsListArea();
 }
 
 async function loadStreams(type, id) {
@@ -1032,6 +1523,7 @@ async function loadStreams(type, id) {
   state.streams = [];
   state.streamsSource = null;
   state.streamsWarning = null;
+  state.streamLimit = STREAM_PAGE_SIZE;
   updateStreamsSectionDOM();
 
   try {
@@ -1042,7 +1534,9 @@ async function loadStreams(type, id) {
     state.streamsWarning = data.warning || null;
   } catch (err) {
     if (reqId !== state.streamsRequestId) return;
-    state.streamsError = err.message || 'Could not fetch streams.';
+    state.streamsError = err.unauthorized
+      ? 'Access token required — enter a valid token to load streams.'
+      : err.message || 'Could not fetch streams.';
   } finally {
     if (reqId === state.streamsRequestId) {
       state.streamsLoading = false;
@@ -1076,15 +1570,21 @@ async function startLeechFromStream(index, btnEl) {
       poster: meta?.poster || undefined,
     };
     const data = await apiFetch('/api/leech', { method: 'POST', body: payload });
-    if (data.job) {
-      upsertJob(data.job);
+    if (data.job) upsertJob(data.job);
+    if (data.job && data.job.status === 'error') {
+      showToast(`Could not start leech: ${data.job.error || 'torrent failed to start'}`, 'error');
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = 'Leech & Get Link';
+      }
+    } else {
+      showToast(`Started leeching “${payload.title}${ep ? ` ${formatEpCode(ep.season, ep.episode)}` : ''}”`, 'success');
     }
-    showToast(`Started leeching “${payload.title}${ep ? ` ${formatEpCode(ep.season, ep.episode)}` : ''}”`, 'success');
-    updateStreamsSectionDOM();
+    patchStreamsFromJobs();
     renderBadges();
     renderMiniBar();
   } catch (err) {
-    showToast(`Could not start leech: ${err.message}`, 'error');
+    if (!err?.unauthorized) showToast(`Could not start leech: ${err.message}`, 'error');
     if (btnEl) {
       btnEl.disabled = false;
       btnEl.textContent = 'Leech & Get Link';
@@ -1103,13 +1603,38 @@ function upsertJob(job) {
   else state.jobs.unshift(job);
 }
 
+function getCacheItems(cache) {
+  if (!cache || typeof cache !== 'object') return [];
+  if (Array.isArray(cache.items)) return cache.items;
+  if (Array.isArray(cache.entries)) return cache.entries;
+  return [];
+}
+
+function applyCacheStats(incoming, { removedId = null } = {}) {
+  if (!incoming || typeof incoming !== 'object') return;
+  const prev = state.cache && typeof state.cache === 'object' ? state.cache : {};
+  const prevItems = getCacheItems(prev);
+  let items;
+  if (Array.isArray(incoming.items)) items = incoming.items;
+  else if (Array.isArray(incoming.entries)) items = incoming.entries;
+  else if (removedId != null) {
+    items = prevItems.filter((item) => String(item?.id || item?.key || '') !== String(removedId));
+  } else {
+    items = prevItems;
+  }
+  const next = { ...incoming, items };
+  if (!Array.isArray(next.entries)) next.entries = items;
+  state.cache = next;
+}
+
 function applyServerState(payload) {
   if (!payload || typeof payload !== 'object') return;
+  if (state.authState === 'unauthorized') return;
   if (Array.isArray(payload.jobs)) {
     state.jobs = payload.jobs;
   }
   if (payload.cache && typeof payload.cache === 'object') {
-    state.cache = payload.cache;
+    applyCacheStats(payload.cache);
   }
   renderBadges();
   renderCache();
@@ -1118,7 +1643,7 @@ function applyServerState(payload) {
     renderDownloads();
   }
   if (state.detailOpen && !state.streamsLoading && state.streams.length > 0) {
-    updateStreamsSectionDOM();
+    patchStreamsFromJobs();
   }
 }
 
@@ -1130,62 +1655,111 @@ function renderBadges() {
   const count = state.jobs.filter((j) => j.status !== 'error').length;
   const text = count > 99 ? '99+' : String(count);
   for (const badge of [el.navJobsBadge, el.mobileJobsBadge]) {
-    badge.hidden = count === 0;
-    badge.textContent = text;
+    setHidden(badge, count === 0);
+    setText(badge, text);
   }
 }
 
+function cacheItemView(item) {
+  const id = item?.id || item?.key || '';
+  const name = item?.title || item?.filename || item?.name || id || 'Cached item';
+  const size = item?.sizeBytes || item?.totalBytes || item?.bytes || 0;
+  const when = item?.lastAccessedAt ? new Date(item.lastAccessedAt).toLocaleString() : '';
+  return {
+    id: String(id),
+    name: String(name),
+    sub: `${formatBytes(size)}${when ? ` · Last used ${when}` : ''}`,
+  };
+}
+
+function renderCacheItemRow(item) {
+  const view = cacheItemView(item);
+  return `
+    <div class="cache-item-row" data-cache-id="${esc(view.id)}">
+      <div class="cache-item-info">
+        <div class="cache-item-name">${esc(view.name)}</div>
+        <div class="cache-item-sub">${esc(view.sub)}</div>
+      </div>
+      ${
+        view.id
+          ? `<button type="button" class="btn btn-danger-ghost btn-sm" data-delete-cache-id="${esc(view.id)}">Remove</button>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function patchCacheItemRow(row, item) {
+  const view = cacheItemView(item);
+  setText(row.querySelector('.cache-item-name'), view.name);
+  setText(row.querySelector('.cache-item-sub'), view.sub);
+}
+
+function renderCacheItems() {
+  const items = getCacheItems(state.cache);
+  const list = el.cacheItemsList;
+  const rows = Array.from(list.children);
+  const sameOrder =
+    rows.length === items.length &&
+    items.every((item, i) => rows[i] && rows[i].dataset.cacheId === cacheItemView(item).id);
+  if (!sameOrder) {
+    list.innerHTML = items.map(renderCacheItemRow).join('');
+    return;
+  }
+  items.forEach((item, i) => patchCacheItemRow(rows[i], item));
+}
+
 function renderCache() {
+  if (state.authState === 'unauthorized') {
+    setText(el.cachePillText, 'Locked');
+    setStyleWidth(el.cachePillFill, '0%');
+    el.cachePillFill.classList.remove('is-high');
+    setText(el.cacheUsedLabel, '— used');
+    setText(el.cacheCapLabel, 'Access token required');
+    setStyleWidth(el.cacheProgressFill, '0%');
+    el.cacheProgressFill.classList.remove('is-danger');
+    setAttr(el.cacheProgressTrack, 'aria-valuenow', '0');
+    setText(el.cacheItemCount, '—');
+    setText(el.cacheFreeDisk, '—');
+    setText(el.cacheTotalDisk, '—');
+    setText(el.cacheActiveCount, '—');
+    setHidden(el.cacheItemsDetails, true);
+    return;
+  }
+
   const cache = state.cache;
   const used = Number(cache?.usedBytes) || 0;
   const cap = Number(cache?.capBytes) || 0;
   const pct = cap > 0 ? Math.min(100, Math.max(0, (used / cap) * 100)) : 0;
 
   // Topbar pill
-  el.cachePillText.textContent = cap > 0 ? `${formatGB(used)} / ${formatGB(cap)} GB` : `${formatBytes(used)}`;
-  el.cachePillFill.style.width = `${pct.toFixed(1)}%`;
+  setText(el.cachePillText, cap > 0 ? `${formatGB(used)} / ${formatGB(cap)} GB` : `${formatBytes(used)}`);
+  setStyleWidth(el.cachePillFill, `${pct.toFixed(1)}%`);
   el.cachePillFill.classList.toggle('is-high', pct >= 85);
 
   // Cache Card
-  el.cacheUsedLabel.textContent = `${formatBytes(used)} used`;
-  el.cacheCapLabel.textContent = cap > 0 ? `of ${formatBytes(cap)} cap (${pct.toFixed(0)}%)` : 'No cap configured';
-  el.cacheProgressFill.style.width = `${pct.toFixed(1)}%`;
+  setText(el.cacheUsedLabel, `${formatBytes(used)} used`);
+  setText(el.cacheCapLabel, cap > 0 ? `of ${formatBytes(cap)} cap (${pct.toFixed(0)}%)` : 'No cap configured');
+  setStyleWidth(el.cacheProgressFill, `${pct.toFixed(1)}%`);
   el.cacheProgressFill.classList.toggle('is-danger', pct >= 88);
-  el.cacheProgressTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
+  setAttr(el.cacheProgressTrack, 'aria-valuenow', String(Math.round(pct)));
 
   const activeCount = getActiveJobs().length;
-  el.cacheItemCount.textContent = String(cache?.itemCount ?? 0);
-  el.cacheFreeDisk.textContent = cache?.freeDiskBytes ? formatBytes(cache.freeDiskBytes) : '—';
-  el.cacheTotalDisk.textContent = cache?.totalDiskBytes ? formatBytes(cache.totalDiskBytes) : '—';
-  el.cacheActiveCount.textContent = String(activeCount);
+  setText(el.cacheItemCount, String(cache?.itemCount ?? 0));
+  setText(el.cacheFreeDisk, cache?.freeDiskBytes ? formatBytes(cache.freeDiskBytes) : '—');
+  setText(el.cacheTotalDisk, cache?.totalDiskBytes ? formatBytes(cache.totalDiskBytes) : '—');
+  setText(el.cacheActiveCount, String(activeCount));
 
-  const items = Array.isArray(cache?.items) ? cache.items : [];
+  const items = getCacheItems(cache);
   if (items.length > 0) {
-    el.cacheItemsDetails.hidden = false;
-    el.cacheItemsSummaryCount.textContent = `${items.length} file${items.length === 1 ? '' : 's'}`;
-    el.cacheItemsList.innerHTML = items
-      .map((item) => {
-        const id = item.id || item.key || '';
-        const name = item.title || item.filename || item.name || id || 'Cached item';
-        const size = item.sizeBytes || item.totalBytes || item.bytes || 0;
-        const when = item.lastAccessedAt ? new Date(item.lastAccessedAt).toLocaleString() : '';
-        return `
-          <div class="cache-item-row">
-            <div class="cache-item-info">
-              <div class="cache-item-name">${esc(name)}</div>
-              <div class="cache-item-sub">${esc(formatBytes(size))}${when ? ` · Last used ${esc(when)}` : ''}</div>
-            </div>
-            ${
-              id
-                ? `<button type="button" class="btn btn-danger-ghost btn-sm" data-delete-cache-id="${esc(id)}">Remove</button>`
-                : ''
-            }
-          </div>
-        `;
-      })
-      .join('');
+    setHidden(el.cacheItemsDetails, false);
+    setText(el.cacheItemsSummaryCount, `${items.length} file${items.length === 1 ? '' : 's'}`);
+    if (state.view === 'downloads' && el.cacheItemsDetails.open) {
+      renderCacheItems();
+    }
   } else {
-    el.cacheItemsDetails.hidden = true;
+    setHidden(el.cacheItemsDetails, true);
+    setText(el.cacheItemsSummaryCount, '');
   }
 }
 
@@ -1202,56 +1776,155 @@ function getFilteredJobs() {
   }
 }
 
+function renderDownloadsUnauthorized() {
+  if (el.jobsList.childElementCount) el.jobsList.innerHTML = '';
+  setText(el.jobsCountLabel, '');
+  setHidden(el.jobsEmptyState, false);
+  if (el.jobsEmptyState.dataset.emptyKey === 'unauthorized') return;
+  el.jobsEmptyState.dataset.emptyKey = 'unauthorized';
+  el.jobsEmptyState.className = 'state-box';
+  el.jobsEmptyState.innerHTML = `
+    <div class="state-box-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="11" width="16" height="10" rx="2"></rect>
+        <path d="M8 11V8a4 4 0 0 1 8 0v3"></path>
+      </svg>
+    </div>
+    <h3>Access token required</h3>
+    <p>This server is protected with ACCESS_TOKEN. Enter a valid token to view your download queue.</p>
+    <button type="button" class="btn btn-primary" id="openTokenGateBtn">Enter Access Token</button>
+  `;
+  document.getElementById('openTokenGateBtn')?.addEventListener('click', () => showTokenGate({ required: true }));
+}
+
+function renderDownloadsEmpty() {
+  if (el.jobsList.childElementCount) el.jobsList.innerHTML = '';
+  setHidden(el.jobsEmptyState, false);
+  const emptyKey = `empty:${state.jobFilter}`;
+  if (el.jobsEmptyState.dataset.emptyKey === emptyKey) return;
+  el.jobsEmptyState.dataset.emptyKey = emptyKey;
+  el.jobsEmptyState.className = 'state-box';
+  const isAll = state.jobFilter === 'all';
+  el.jobsEmptyState.innerHTML = `
+    <div class="state-box-icon" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+        <polyline points="7 10 12 15 17 10"></polyline>
+        <line x1="12" y1="15" x2="12" y2="3"></line>
+      </svg>
+    </div>
+    <h3>${isAll ? 'Your queue is empty' : `No ${esc(state.jobFilter)} jobs`}</h3>
+    <p>${isAll ? 'Browse Movies or Series to pick a stream, or paste any magnet link to start leeching.' : 'Try switching the filter tab back to All.'}</p>
+    <button type="button" class="btn btn-primary" id="emptyDownloadsActionBtn">${isAll ? 'Browse Movies' : 'Show All Jobs'}</button>
+  `;
+  document.getElementById('emptyDownloadsActionBtn')?.addEventListener('click', () => {
+    if (isAll) switchNav('movie');
+    else {
+      state.jobFilter = 'all';
+      updateJobFilterPills();
+      renderDownloads();
+    }
+  });
+}
+
 function renderDownloads() {
+  if (state.authState === 'unauthorized') {
+    renderDownloadsUnauthorized();
+    return;
+  }
   const filtered = getFilteredJobs();
-  el.jobsCountLabel.textContent = `${filtered.length} item${filtered.length === 1 ? '' : 's'}`;
+  setText(el.jobsCountLabel, `${filtered.length} item${filtered.length === 1 ? '' : 's'}`);
 
   if (filtered.length === 0) {
-    el.jobsList.innerHTML = '';
-    el.jobsEmptyState.hidden = false;
-    el.jobsEmptyState.className = 'state-box';
-    const isAll = state.jobFilter === 'all';
-    el.jobsEmptyState.innerHTML = `
-      <div class="state-box-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-          <polyline points="7 10 12 15 17 10"></polyline>
-          <line x1="12" y1="15" x2="12" y2="3"></line>
-        </svg>
-      </div>
-      <h3>${isAll ? 'Your queue is empty' : `No ${esc(state.jobFilter)} jobs`}</h3>
-      <p>${isAll ? 'Browse Movies or Series to pick a stream, or paste any magnet link to start leeching.' : 'Try switching the filter tab back to All.'}</p>
-      <button type="button" class="btn btn-primary" id="emptyDownloadsActionBtn">${isAll ? 'Browse Movies' : 'Show All Jobs'}</button>
-    `;
-    document.getElementById('emptyDownloadsActionBtn')?.addEventListener('click', () => {
-      if (isAll) switchNav('movie');
-      else {
-        state.jobFilter = 'all';
-        updateJobFilterPills();
-        renderDownloads();
-      }
-    });
+    renderDownloadsEmpty();
     return;
   }
 
-  el.jobsEmptyState.hidden = true;
-  el.jobsList.innerHTML = filtered.map(renderJobCard).join('');
+  setHidden(el.jobsEmptyState, true);
+  el.jobsEmptyState.dataset.emptyKey = '';
+  const ids = filtered.map((job) => job.id);
+  const cards = Array.from(el.jobsList.children);
+  const sameOrder = cards.length === ids.length && cards.every((card, i) => card.dataset.jobId === ids[i]);
+  if (!sameOrder) {
+    el.jobsList.innerHTML = filtered.map((job) => renderJobCardSkeleton(job)).join('');
+    const rendered = Array.from(el.jobsList.children);
+    filtered.forEach((job, i) => patchJobCard(rendered[i], job));
+    return;
+  }
+  filtered.forEach((job, i) => patchJobCard(cards[i], job));
 }
 
-function renderJobCard(job) {
+function renderJobCardSkeleton(job) {
   const poster = safeUrl(job.poster, POSTER_FALLBACK);
-  const epCode = job.type === 'series' ? formatEpCode(job.season, job.episode) : '';
-  const status = job.status || 'resolving';
-  const progressRaw = Number(job.progress) || 0;
-  const pct = Math.max(0, Math.min(100, status === 'ready' ? 100 : progressRaw * 100));
+  return `
+    <article class="job-card" data-job-id="${esc(job.id)}">
+      <div class="job-poster">
+        <img src="${esc(poster)}" alt="${esc(job.title || 'Poster')}" loading="lazy" data-fallback="poster" />
+      </div>
+      <div class="job-main">
+        <div class="job-top">
+          <div class="job-titles">
+            <div class="job-title-line">
+              <h3 class="job-title"></h3>
+              <span class="job-ep-pill" hidden></span>
+            </div>
+            <p class="job-filename" hidden></p>
+          </div>
+          <span class="status-pill"></span>
+        </div>
+        <div class="job-progress-wrap">
+          <div class="progress-track">
+            <div class="progress-fill"></div>
+          </div>
+          <div class="job-progress-meta">
+            <div class="job-stats-inline">
+              <span data-job-stat="resolving" hidden>Fetching torrent metadata &amp; peers…</span>
+              <span data-job-stat="pct" hidden></span>
+              <span data-job-stat="speed" hidden></span>
+              <span data-job-stat="peers" hidden></span>
+              <span data-job-stat="eta" hidden></span>
+              <span data-job-stat="ready" hidden style="color:#86efac">100% · Ready to stream</span>
+              <span data-job-stat="error" hidden style="color:#fda4af">Stopped</span>
+            </div>
+            <span data-job-bytes></span>
+          </div>
+        </div>
+        <p class="job-error-text" hidden></p>
+        <div class="direct-link-box" hidden>
+          <span class="direct-link-label">Direct</span>
+          <input type="text" class="direct-link-input" readonly aria-label="Direct HTTP link" data-select-on-click="1" />
+          <button type="button" class="btn btn-secondary btn-sm" data-job-copy="${esc(job.id)}">Copy Link</button>
+        </div>
+        <div class="job-actions">
+          <button type="button" class="btn btn-ready btn-sm" data-job-play="${esc(job.id)}" hidden>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+            <span>Play</span>
+          </button>
+          <a class="btn btn-secondary btn-sm" data-job-download="${esc(job.id)}" hidden download>
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Download</span>
+          </a>
+          <span class="job-actions-spacer"></span>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function patchJobCard(card, job) {
+  if (!card || !job) return;
+  const statusRaw = String(job.status || 'resolving');
+  const status = statusRaw.replace(/[^a-z0-9_-]/gi, '') || 'resolving';
   const statusLabels = {
     resolving: 'Resolving',
     downloading: 'Downloading',
     ready: 'Ready',
     error: 'Error',
   };
-  const statusLabel = statusLabels[status] || status;
-
+  const statusLabel = statusLabels[status] || statusRaw;
+  const progressRaw = Number(job.progress) || 0;
+  const pct = Math.max(0, Math.min(100, status === 'ready' ? 100 : progressRaw * 100));
   const progressClass =
     status === 'ready'
       ? 'progress-green'
@@ -1260,82 +1933,85 @@ function renderJobCard(job) {
         : status === 'resolving'
           ? 'progress-violet progress-indeterminate'
           : 'progress-sky progress-animated';
-
-  const directUrl = absoluteUrl(job.directUrl);
-  const downloadUrl = absoluteUrl(job.downloadUrl) || (directUrl ? `${directUrl}${directUrl.includes('?') ? '&' : '?'}download=1` : '');
-
+  const directUrl = jobDirectLink(job);
+  const downloadUrl = jobDownloadLink(job);
   const showDirect = Boolean(directUrl) && (status === 'ready' || status === 'downloading');
+  const epCode = job.type === 'series' ? formatEpCode(job.season, job.episode) : '';
+  const title = job.title || job.filename || 'Untitled';
 
-  return `
-    <article class="job-card is-${esc(status)}" data-job-id="${esc(job.id)}">
-      <div class="job-poster">
-        <img src="${esc(poster)}" alt="${esc(job.title || 'Poster')}" loading="lazy" data-fallback="poster" />
-      </div>
-      <div class="job-main">
-        <div class="job-top">
-          <div class="job-titles">
-            <div class="job-title-line">
-              <h3 class="job-title">${esc(job.title || job.filename || 'Untitled')}</h3>
-              ${epCode ? `<span class="job-ep-pill">${esc(epCode)}</span>` : ''}
-            </div>
-            ${job.filename ? `<p class="job-filename">${esc(job.filename)}</p>` : ''}
-          </div>
-          <span class="status-pill is-${esc(status)}">${esc(statusLabel)}</span>
-        </div>
+  const cardClass = `job-card is-${status}`;
+  if (card.className !== cardClass) card.className = cardClass;
 
-        <div class="job-progress-wrap">
-          <div class="progress-track">
-            <div class="progress-fill ${progressClass}" style="width:${pct.toFixed(1)}%"></div>
-          </div>
-          <div class="job-progress-meta">
-            <div class="job-stats-inline">
-              ${status === 'resolving' ? '<span>Fetching torrent metadata &amp; peers…</span>' : ''}
-              ${
-                status === 'downloading'
-                  ? `<span>${pct.toFixed(1)}%</span>
-                     <span>${esc(formatSpeed(job.downloadSpeed))}</span>
-                     <span>${esc(String(job.peers ?? 0))} peers</span>
-                     <span>ETA ${esc(formatEta(job.etaSeconds))}</span>`
-                  : ''
-              }
-              ${status === 'ready' ? `<span style="color:#86efac">100% · Ready to stream</span>` : ''}
-              ${status === 'error' ? `<span style="color:#fda4af">Stopped</span>` : ''}
-            </div>
-            <span>${esc(formatBytes(job.downloadedBytes))}${job.totalBytes ? ` / ${esc(formatBytes(job.totalBytes))}` : ''}</span>
-          </div>
-        </div>
+  const img = card.querySelector('.job-poster img');
+  if (img) {
+    const poster = safeUrl(job.poster, POSTER_FALLBACK);
+    if (img.getAttribute('src') !== poster) {
+      img.dataset.fallbackApplied = '';
+      img.src = poster;
+    }
+    setAttr(img, 'alt', job.title || 'Poster');
+  }
+  setText(card.querySelector('.job-title'), title);
+  const epEl = card.querySelector('.job-ep-pill');
+  setText(epEl, epCode);
+  setHidden(epEl, !epCode);
+  const fileEl = card.querySelector('.job-filename');
+  setText(fileEl, job.filename || '');
+  setHidden(fileEl, !job.filename);
 
-        ${status === 'error' && job.error ? `<p class="job-error-text">${esc(job.error)}</p>` : ''}
+  const pill = card.querySelector('.status-pill');
+  setClass(pill, `status-pill is-${status}`);
+  setText(pill, statusLabel);
 
-        ${
-          showDirect
-            ? `<div class="direct-link-box">
-                <span class="direct-link-label">Direct</span>
-                <input type="text" class="direct-link-input" readonly value="${esc(directUrl)}" aria-label="Direct HTTP link" data-select-on-click="1" />
-                <button type="button" class="btn btn-secondary btn-sm" data-job-copy="${esc(job.id)}">Copy Link</button>
-              </div>`
-            : ''
-        }
+  const fill = card.querySelector('.progress-fill');
+  setClass(fill, `progress-fill ${progressClass}`);
+  setStyleWidth(fill, `${pct.toFixed(1)}%`);
 
-        <div class="job-actions">
-          ${
-            showDirect
-              ? `<button type="button" class="btn btn-ready btn-sm" data-job-play="${esc(job.id)}">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-                  <span>Play</span>
-                </button>
-                <a class="btn btn-secondary btn-sm" href="${esc(downloadUrl)}" download>
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-                  <span>Download</span>
-                </a>`
-              : ''
-          }
-          <span class="job-actions-spacer"></span>
-          <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
-        </div>
-      </div>
-    </article>
-  `;
+  const stat = (name) => card.querySelector(`[data-job-stat="${name}"]`);
+  const downloading = status === 'downloading';
+  setHidden(stat('resolving'), status !== 'resolving');
+  setHidden(stat('pct'), !downloading);
+  setText(stat('pct'), downloading ? `${pct.toFixed(1)}%` : '');
+  setHidden(stat('speed'), !downloading);
+  setText(stat('speed'), downloading ? formatSpeed(job.downloadSpeed) : '');
+  setHidden(stat('peers'), !downloading);
+  setText(stat('peers'), downloading ? `${job.peers ?? 0} peers` : '');
+  setHidden(stat('eta'), !downloading);
+  setText(stat('eta'), downloading ? `ETA ${formatEta(job.etaSeconds)}` : '');
+  setHidden(stat('ready'), status !== 'ready');
+  setHidden(stat('error'), status !== 'error');
+
+  setText(
+    card.querySelector('[data-job-bytes]'),
+    `${formatBytes(job.downloadedBytes)}${job.totalBytes ? ` / ${formatBytes(job.totalBytes)}` : ''}`
+  );
+
+  const errorEl = card.querySelector('.job-error-text');
+  const showError = status === 'error' && Boolean(job.error);
+  setHidden(errorEl, !showError);
+  setText(errorEl, showError ? job.error : '');
+
+  const box = card.querySelector('.direct-link-box');
+  setHidden(box, !showDirect);
+  const input = card.querySelector('.direct-link-input');
+  if (input && input.value !== directUrl) input.value = directUrl;
+
+  const copyBtn = card.querySelector('[data-job-copy]');
+  if (copyBtn && copyBtn.dataset.jobCopy !== job.id) copyBtn.dataset.jobCopy = job.id;
+  const playBtn = card.querySelector('[data-job-play]');
+  if (playBtn) {
+    if (playBtn.dataset.jobPlay !== job.id) playBtn.dataset.jobPlay = job.id;
+    setHidden(playBtn, !showDirect);
+  }
+  const downloadLink = card.querySelector('[data-job-download]');
+  if (downloadLink) {
+    if (downloadLink.dataset.jobDownload !== job.id) downloadLink.dataset.jobDownload = job.id;
+    setHidden(downloadLink, !showDirect);
+    if (downloadUrl) setAttr(downloadLink, 'href', downloadUrl);
+    else if (downloadLink.hasAttribute('href')) downloadLink.removeAttribute('href');
+  }
+  const deleteBtn = card.querySelector('[data-job-delete]');
+  if (deleteBtn && deleteBtn.dataset.jobDelete !== job.id) deleteBtn.dataset.jobDelete = job.id;
 }
 
 function updateJobFilterPills() {
@@ -1347,17 +2023,19 @@ function updateJobFilterPills() {
 function renderMiniBar() {
   const active = getActiveJobs();
   if (state.view !== 'discover' || active.length === 0) {
-    el.miniBar.hidden = true;
+    setHidden(el.miniBar, true);
     return;
   }
   const job = active[0];
   const epCode = job.type === 'series' ? ` ${formatEpCode(job.season, job.episode)}` : '';
   const pct = Math.round((Number(job.progress) || 0) * 100);
-  el.miniBar.hidden = false;
-  el.miniBarTitle.textContent = `${job.title || job.filename || 'Active leech'}${epCode}`;
-  el.miniBarMeta.textContent =
-    job.status === 'resolving' ? 'Resolving…' : `${pct}% · ${formatSpeed(job.downloadSpeed)}`;
-  el.miniBarFill.style.width = job.status === 'resolving' ? '40%' : `${pct}%`;
+  setHidden(el.miniBar, false);
+  setText(el.miniBarTitle, `${job.title || job.filename || 'Active leech'}${epCode}`);
+  setText(
+    el.miniBarMeta,
+    job.status === 'resolving' ? 'Resolving…' : `${pct}% · ${formatSpeed(job.downloadSpeed)}`
+  );
+  setStyleWidth(el.miniBarFill, job.status === 'resolving' ? '40%' : `${pct}%`);
   el.miniBarFill.classList.toggle('progress-indeterminate', job.status === 'resolving');
   el.miniBarFill.classList.toggle('progress-animated', job.status === 'downloading');
 }
@@ -1365,8 +2043,8 @@ function renderMiniBar() {
 function openVideoPlayer(jobId) {
   const job = state.jobs.find((j) => j.id === jobId);
   if (!job || !job.directUrl) return;
-  const direct = absoluteUrl(job.directUrl);
-  const download = absoluteUrl(job.downloadUrl) || `${direct}${direct.includes('?') ? '&' : '?'}download=1`;
+  const direct = jobDirectLink(job);
+  const download = jobDownloadLink(job);
   const epCode = job.type === 'series' ? ` ${formatEpCode(job.season, job.episode)}` : '';
 
   state.playerJobId = jobId;
@@ -1377,7 +2055,7 @@ function openVideoPlayer(jobId) {
   el.playerError.hidden = true;
 
   el.playerVideo.src = direct;
-  openModal(el.playerModal);
+  openModal(el.playerModal, { focus: el.playerModal.querySelector('[data-close-modal="playerModal"]') });
   el.playerVideo.play().catch(() => {
     // Autoplay may be blocked by browser policy; user can click play manually
   });
@@ -1387,17 +2065,22 @@ async function fetchJobsSnapshot() {
   try {
     const data = await apiFetch('/api/jobs');
     applyServerState(data);
+    return true;
   } catch {
-    // quiet during background polling
+    // quiet during background polling; 401 handled by apiFetch
+    return false;
   }
 }
 
 async function deleteJob(jobId) {
   const job = state.jobs.find((j) => j.id === jobId);
   const label = job ? `${job.title || job.filename || 'this job'}` : 'this job';
+  const activeStreams = Number(job?.activeStreams) || 0;
+  const activeNote =
+    activeStreams > 0 ? ` ${activeStreams} active stream${activeStreams === 1 ? '' : 's'} will be interrupted.` : '';
   const ok = await confirmDialog(
     'Delete job & cached file?',
-    `Remove “${label}” from your queue and delete its local cached data?`,
+    `Remove “${label}” from your queue and delete its local cached data?${activeNote}`,
     'Delete'
   );
   if (!ok) return;
@@ -1405,15 +2088,16 @@ async function deleteJob(jobId) {
   try {
     const data = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
     state.jobs = state.jobs.filter((j) => j.id !== jobId);
-    if (data.cache) state.cache = data.cache;
+    applyCacheStats(data.cache, { removedId: jobId });
+    if (state.playerJobId === jobId) closeModal(el.playerModal);
     renderBadges();
     renderCache();
-    renderDownloads();
+    if (state.view === 'downloads') renderDownloads();
     renderMiniBar();
-    if (state.detailOpen) updateStreamsSectionDOM();
+    patchStreamsFromJobs();
     showToast('Job and cached file removed.', 'success');
   } catch (err) {
-    showToast(`Failed to delete job: ${err.message}`, 'error');
+    if (!err?.unauthorized) showToast(`Failed to delete job: ${err.message}`, 'error');
   }
 }
 
@@ -1422,11 +2106,19 @@ async function deleteCacheItem(cacheId) {
   if (!ok) return;
   try {
     const data = await apiFetch(`/api/cache/${encodeURIComponent(cacheId)}`, { method: 'DELETE' });
-    if (data.cache) state.cache = data.cache;
+    applyCacheStats(data.cache, { removedId: cacheId });
+    if (state.jobs.some((j) => j.id === cacheId)) {
+      state.jobs = state.jobs.filter((j) => j.id !== cacheId);
+      if (state.playerJobId === cacheId) closeModal(el.playerModal);
+      renderBadges();
+      renderMiniBar();
+      if (state.view === 'downloads') renderDownloads();
+      patchStreamsFromJobs();
+    }
     renderCache();
     showToast('Cached entry removed.', 'success');
   } catch (err) {
-    showToast(`Could not remove cache item: ${err.message}`, 'error');
+    if (!err?.unauthorized) showToast(`Could not remove cache item: ${err.message}`, 'error');
   }
 }
 
@@ -1441,12 +2133,13 @@ async function purgeUnusedCache() {
   el.purgeCacheBtn.disabled = true;
   try {
     const data = await apiFetch('/api/cache/purge', { method: 'POST' });
-    if (data.cache) state.cache = data.cache;
+    applyCacheStats(data.cache);
     await fetchJobsSnapshot();
+    renderCache();
     const removed = Number(data.removed) || 0;
     showToast(removed > 0 ? `Purged ${removed} unused file${removed === 1 ? '' : 's'}.` : 'No unused files to purge.', 'success');
   } catch (err) {
-    showToast(`Cache purge failed: ${err.message}`, 'error');
+    if (!err?.unauthorized) showToast(`Cache purge failed: ${err.message}`, 'error');
   } finally {
     el.purgeCacheBtn.disabled = false;
   }
@@ -1461,12 +2154,13 @@ function setSseIndicator(mode) {
   el.liveIndicator.dataset.state = mode;
   const label = el.liveIndicator.querySelector('.live-label');
   if (label) {
-    label.textContent = mode === 'live' ? 'Live' : mode === 'polling' ? 'Polling' : 'Connecting';
+    const labels = { live: 'Live', polling: 'Polling', unauthorized: 'Locked', connecting: 'Connecting' };
+    label.textContent = labels[mode] || 'Connecting';
   }
 }
 
 function startFallbackPolling() {
-  if (pollTimer) return;
+  if (pollTimer || state.authState === 'unauthorized') return;
   setSseIndicator('polling');
   pollTimer = setInterval(fetchJobsSnapshot, 3000);
 }
@@ -1478,50 +2172,141 @@ function stopFallbackPolling() {
   }
 }
 
-function connectEvents() {
-  if (eventSource) {
+function disconnectEvents() {
+  if (sseController) {
+    const controller = sseController;
+    sseController = null;
     try {
-      eventSource.close();
+      controller.abort();
     } catch {
       // ignore
     }
-    eventSource = null;
   }
+}
 
-  if (typeof EventSource === 'undefined') {
+function stopLiveUpdates() {
+  disconnectEvents();
+  stopFallbackPolling();
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (state.authState === 'unauthorized') return;
+  clearTimeout(reconnectTimer);
+  const delay = Math.min(15000, 1500 * Math.pow(1.6, reconnectAttempt++));
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (state.authState !== 'unauthorized') connectEvents();
+  }, delay);
+}
+
+function handleSseFrame(frame) {
+  if (!frame) return;
+  let eventName = 'message';
+  const dataLines = [];
+  for (const line of frame.split('\n')) {
+    if (!line || line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value;
+    else if (field === 'data') dataLines.push(value);
+  }
+  if (eventName !== 'state' && eventName !== 'message') return;
+  if (dataLines.length === 0) return;
+  try {
+    const payload = JSON.parse(dataLines.join('\n'));
+    applyServerState(payload);
+    stopFallbackPolling();
+    setSseIndicator('live');
+  } catch {
+    // ignore malformed event payload
+  }
+}
+
+async function connectEvents() {
+  disconnectEvents();
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (state.authState === 'unauthorized') return;
+  if (typeof fetch === 'undefined' || typeof TextDecoder === 'undefined') {
     startFallbackPolling();
     return;
   }
 
   setSseIndicator(pollTimer ? 'polling' : 'connecting');
-  const es = new EventSource('/api/events');
-  eventSource = es;
+  const controller = new AbortController();
+  sseController = controller;
 
-  es.addEventListener('open', () => {
-    reconnectAttempt = 0;
-    stopFallbackPolling();
-    setSseIndicator('live');
-  });
-
-  es.addEventListener('state', (evt) => {
-    try {
-      const payload = JSON.parse(evt.data);
-      applyServerState(payload);
-      stopFallbackPolling();
-      setSseIndicator('live');
-    } catch {
-      // ignore malformed event payload
-    }
-  });
-
-  es.addEventListener('error', () => {
-    es.close();
-    eventSource = null;
+  let res;
+  try {
+    res = await fetch('/api/events', {
+      method: 'GET',
+      headers: authHeaders({ Accept: 'text/event-stream' }),
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+  } catch {
+    if (controller.signal.aborted || state.authState === 'unauthorized') return;
     startFallbackPolling();
-    clearTimeout(reconnectTimer);
-    const delay = Math.min(15000, 1500 * Math.pow(1.6, reconnectAttempt++));
-    reconnectTimer = setTimeout(connectEvents, delay);
-  });
+    scheduleReconnect();
+    return;
+  }
+  if (controller.signal.aborted || state.authState === 'unauthorized') return;
+
+  if (res.status === 401) {
+    if (sseController === controller) sseController = null;
+    handleUnauthorized();
+    return;
+  }
+  if (!res.ok || !res.body || typeof res.body.getReader !== 'function') {
+    if (sseController === controller) sseController = null;
+    startFallbackPolling();
+    scheduleReconnect();
+    return;
+  }
+
+  reconnectAttempt = 0;
+  stopFallbackPolling();
+  setSseIndicator('live');
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, '\n');
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        handleSseFrame(frame);
+        boundary = buffer.indexOf('\n\n');
+      }
+      if (controller.signal.aborted || state.authState === 'unauthorized') {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+    }
+  } catch {
+    if (controller.signal.aborted || state.authState === 'unauthorized') return;
+  }
+
+  if (sseController === controller) sseController = null;
+  if (state.authState === 'unauthorized') return;
+  startFallbackPolling();
+  scheduleReconnect();
 }
 
 // ---------------------------------------------------------------------------
@@ -1539,21 +2324,16 @@ function updateStremioManifestUrl() {
 }
 
 function openStremioModal() {
-  const saved = getStoredAccessToken();
+  const saved = (state.token || readStoredToken() || '').trim();
   if (saved && !el.stremioTokenInput.value) el.stremioTokenInput.value = saved;
   updateStremioManifestUrl();
-  openModal(el.stremioModal);
-  setTimeout(() => el.stremioCopyManifestBtn.focus(), 60);
+  openModal(el.stremioModal, { focus: el.stremioCopyManifestBtn });
 }
 
 function handleStremioTokenInput() {
   const token = (el.stremioTokenInput.value || '').trim();
-  try {
-    if (token) localStorage.setItem('freakymagnets.accessToken', token);
-    else localStorage.removeItem('freakymagnets.accessToken');
-  } catch {
-    // ignore storage failures
-  }
+  state.token = token;
+  storeToken(token);
   updateStremioManifestUrl();
 }
 
@@ -1564,8 +2344,7 @@ function handleStremioTokenInput() {
 function openMagnetModal() {
   el.magnetFormError.hidden = true;
   el.magnetForm.reset();
-  openModal(el.magnetModal);
-  setTimeout(() => el.magnetInput.focus(), 60);
+  openModal(el.magnetModal, { focus: el.magnetInput });
 }
 
 async function handleMagnetSubmit(evt) {
@@ -1645,6 +2424,15 @@ function bindEvents() {
   el.cachePillBtn.addEventListener('click', () => switchNav('downloads'));
   el.miniBarJumpBtn.addEventListener('click', () => switchNav('downloads'));
 
+  // Access token dialog
+  el.tokenBtn.addEventListener('click', () => {
+    showTokenGate({ required: state.authState === 'unauthorized' });
+  });
+  el.tokenForm.addEventListener('submit', handleTokenSubmit);
+  el.cacheItemsDetails.addEventListener('toggle', () => {
+    if (el.cacheItemsDetails.open) renderCacheItems();
+  });
+
   // Search with debounce
   el.searchInput.addEventListener('input', () => {
     const val = el.searchInput.value.trim();
@@ -1706,8 +2494,9 @@ function bindEvents() {
 
   // Refresh & Purge
   el.refreshJobsBtn.addEventListener('click', async () => {
-    await fetchJobsSnapshot();
-    showToast('Queue refreshed.', 'info');
+    const refreshed = await fetchJobsSnapshot();
+    if (state.authState === 'unauthorized') return;
+    showToast(refreshed ? 'Queue refreshed.' : 'Could not refresh queue.', refreshed ? 'info' : 'error');
   });
   el.purgeCacheBtn.addEventListener('click', purgeUnusedCache);
 
@@ -1730,7 +2519,7 @@ function bindEvents() {
     const copyBtn = evt.target.closest('[data-job-copy]');
     if (copyBtn) {
       const job = state.jobs.find((j) => j.id === copyBtn.dataset.jobCopy);
-      if (job?.directUrl) copyText(absoluteUrl(job.directUrl), 'Direct link copied!');
+      if (job?.directUrl) copyText(jobDirectLink(job), 'Direct link copied!');
       return;
     }
     const playBtn = evt.target.closest('[data-job-play]');
@@ -1775,7 +2564,12 @@ function bindEvents() {
     const filterBtn = evt.target.closest('[data-stream-filter]');
     if (filterBtn) {
       state.streamFilter = filterBtn.dataset.streamFilter;
-      updateStreamsSectionDOM();
+      updateStreamsControlsState();
+      renderStreamsListArea({ resetLimit: true });
+      return;
+    }
+    if (evt.target.closest('#streamsMoreBtn')) {
+      showMoreStreams();
       return;
     }
     const leechBtn = evt.target.closest('[data-stream-leech]');
@@ -1795,7 +2589,7 @@ function bindEvents() {
     const copyLinkBtn = evt.target.closest('[data-stream-copy-link]');
     if (copyLinkBtn) {
       const job = state.jobs.find((j) => j.id === copyLinkBtn.dataset.streamCopyLink);
-      if (job?.directUrl) copyText(absoluteUrl(job.directUrl), 'Direct link copied!');
+      if (job?.directUrl) copyText(jobDirectLink(job), 'Direct link copied!');
       return;
     }
     const playBtn = evt.target.closest('[data-stream-play]');
@@ -1821,7 +2615,7 @@ function bindEvents() {
   el.detailModalBody.addEventListener('change', (evt) => {
     if (evt.target.id === 'streamSortSelect') {
       state.streamSort = evt.target.value;
-      updateStreamsSectionDOM();
+      renderStreamsListArea({ resetLimit: true });
     }
   });
 
@@ -1833,7 +2627,7 @@ function bindEvents() {
 
   const copyActivePlayerLink = () => {
     const job = state.jobs.find((j) => j.id === state.playerJobId);
-    if (job?.directUrl) copyText(absoluteUrl(job.directUrl), 'Direct link copied — open in VLC/MPV!');
+    if (job?.directUrl) copyText(jobDirectLink(job), 'Direct link copied — open in VLC/MPV!');
   };
   el.playerCopyBtn.addEventListener('click', copyActivePlayerLink);
   el.playerErrorCopyBtn.addEventListener('click', copyActivePlayerLink);
@@ -1850,7 +2644,7 @@ function bindEvents() {
     });
   });
 
-  for (const modal of [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal]) {
+  for (const modal of [el.detailModal, el.magnetModal, el.stremioModal, el.playerModal, el.confirmModal, el.tokenModal]) {
     modal.addEventListener('click', (evt) => {
       if (evt.target === modal) {
         if (modal === el.confirmModal) resolveConfirm(false);
@@ -1859,14 +2653,20 @@ function bindEvents() {
     });
   }
 
-  // Escape closes topmost modal
+  // Focus trap + Escape closes topmost modal
   document.addEventListener('keydown', (evt) => {
+    if (evt.key === 'Tab') {
+      handleModalTabKey(evt);
+      return;
+    }
     if (evt.key !== 'Escape') return;
-    if (!el.confirmModal.hidden) return resolveConfirm(false);
-    if (!el.playerModal.hidden) return closeModal(el.playerModal);
-    if (!el.stremioModal.hidden) return closeModal(el.stremioModal);
-    if (!el.magnetModal.hidden) return closeModal(el.magnetModal);
-    if (!el.detailModal.hidden) return closeModal(el.detailModal);
+    const top = topModal();
+    if (!top) return;
+    if (top === el.confirmModal) {
+      resolveConfirm(false);
+      return;
+    }
+    closeModal(top);
   });
 
   // Graceful fallback for failed poster / thumbnail images (capture phase)
@@ -1893,11 +2693,41 @@ function bindEvents() {
 // Init
 // ---------------------------------------------------------------------------
 
+async function startAuthenticatedSession() {
+  if (state.authState === 'unauthorized' && !state.token) return;
+  state.authState = 'ok';
+  setSseIndicator(pollTimer ? 'polling' : 'connecting');
+  renderAuthUi();
+  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot()]);
+  if (state.authState === 'unauthorized') return;
+  connectEvents();
+}
+
 async function init() {
   renderGenreChips();
   bindEvents();
-  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot()]);
-  connectEvents();
+  state.token = readStoredToken();
+  renderAuthUi();
+  renderCache();
+
+  let health = null;
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (res.ok) health = await res.json().catch(() => null);
+  } catch {
+    // health check failed — fall through and try normal startup
+  }
+  state.authRequired = Boolean(health && health.authRequired);
+  renderAuthUi();
+  if (state.authRequired && !state.token) {
+    state.authState = 'unauthorized';
+    setSseIndicator('unauthorized');
+    renderCache();
+    if (state.view === 'downloads') renderDownloads();
+    showTokenGate({ required: true });
+    return;
+  }
+  await startAuthenticatedSession();
 }
 
 init();

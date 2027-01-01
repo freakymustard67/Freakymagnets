@@ -690,12 +690,8 @@ describe('H3 cached used-bytes, cheap health, and shared SSE hub', () => {
     }
 
     // Backpressure: first write returns false, next tick drops the client.
-    let builds = 0;
     const hub = new SseHub({
-      buildSnapshot: () => {
-        builds += 1;
-        return '{"ok":true}';
-      },
+      buildSnapshot: () => '{"ok":true}',
       intervalMs: 20,
       heartbeatMs: 5000,
       maxClients: 4,

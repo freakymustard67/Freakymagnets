@@ -4,7 +4,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { EventEmitter } from 'node:events';
 
 import { isLoopbackHost, loadConfig, normalizePublicBaseUrl } from '../server/config.js';
 import {
@@ -64,47 +63,6 @@ async function listen(app) {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return { server, base: `http://127.0.0.1:${port}`, port };
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function makeFakeEngine() {
-  const state = { clients: [], torrents: [], addCalls: [] };
-  const factory = async () => {
-    const client = new EventEmitter();
-    client.added = [];
-    client.destroyed = false;
-    client.get = async () => null;
-    client.add = (magnet, opts) => {
-      const torrent = new EventEmitter();
-      torrent.files = [];
-      torrent.pieces = [];
-      torrent.numPeers = 0;
-      torrent.downloadSpeed = 0;
-      torrent.uploadSpeed = 0;
-      torrent.ready = false;
-      torrent.done = false;
-      torrent.destroyed = false;
-      torrent.deselect = () => {};
-      torrent.destroy = (_opts, cb) => {
-        torrent.destroyed = true;
-        if (typeof cb === 'function') cb();
-      };
-      client.added.push({ magnet, opts, torrent });
-      state.addCalls.push({ magnet, opts, client, torrent });
-      state.torrents.push(torrent);
-      return torrent;
-    };
-    client.destroy = (cb) => {
-      client.destroyed = true;
-      if (typeof cb === 'function') cb();
-    };
-    state.clients.push(client);
-    return client;
-  };
-  return { state, factory };
 }
 
 function seedReadyEntry(tmpDir, id, hash, filename, content = '0123456789ABCDEF') {

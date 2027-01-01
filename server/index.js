@@ -106,10 +106,6 @@ function sha256(value) {
   return crypto.createHash('sha256').update(String(value ?? '')).digest();
 }
 
-function timingSafeEquals(a, b) {
-  return crypto.timingSafeEqual(sha256(a), sha256(b));
-}
-
 function isQueryTokenAllowed(req) {
   const method = String(req.method || '').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') return false;

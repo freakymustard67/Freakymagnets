@@ -584,7 +584,7 @@ function filenameFromUrl(url) {
 export function parseStreamEntry(raw, { defaultTitle = '', providerId = '', providerLabel = '' } = {}) {
   if (!raw || typeof raw !== 'object') return null;
 
-  let infoHash = null;
+  let infoHash;
   try {
     infoHash = normalizeInfoHash(raw.infoHash);
   } catch {
