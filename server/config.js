@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 
 export const GiB = 1024 ** 3;
@@ -219,6 +221,33 @@ function stripTrailingSlash(url) {
   return String(url || '').trim().replace(/\/+$/, '');
 }
 
+export function isLoopbackHost(host) {
+  const value = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!value) return false;
+  if (value === 'localhost' || value.endsWith('.localhost')) return true;
+  if (value === '::1') return true;
+  if (value.startsWith('::ffff:')) {
+    const mapped = value.slice('::ffff:'.length);
+    if (net.isIP(mapped) === 4) return mapped.startsWith('127.');
+  }
+  if (net.isIP(value) === 4) return value.startsWith('127.');
+  return false;
+}
+
+export function normalizePublicBaseUrl(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return '';
+    if (url.username || url.password) return '';
+    const pathname = url.pathname.replace(/\/+$/, '');
+    return `${url.protocol}//${url.host}${pathname}`;
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Load application configuration from env with optional overrides.
  */
@@ -245,11 +274,33 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
   const downloadLimitRaw = parseIntOrDefault(env.WEBTORRENT_DOWNLOAD_LIMIT, -1);
   const uploadLimitRaw = parseIntOrDefault(env.WEBTORRENT_UPLOAD_LIMIT, -1);
 
+  const host = (env.HOST || '127.0.0.1').trim() || '127.0.0.1';
+  let accessToken = (env.ACCESS_TOKEN || '').trim();
+  let accessTokenGenerated = false;
+  if (env.ACCESS_TOKEN !== undefined && String(env.ACCESS_TOKEN).length > 0 && !accessToken) {
+    console.warn('[config] ACCESS_TOKEN is blank after trimming; treating as unset');
+  }
+  if (!isLoopbackHost(host) && !accessToken) {
+    accessToken = crypto.randomBytes(24).toString('base64url');
+    accessTokenGenerated = true;
+  }
+
+  const rawPublicBaseUrl = env.PUBLIC_BASE_URL || '';
+  const publicBaseUrl = normalizePublicBaseUrl(rawPublicBaseUrl);
+  if (String(rawPublicBaseUrl).trim() && !publicBaseUrl) {
+    console.warn('[config] PUBLIC_BASE_URL is invalid (must be an http/https URL without credentials); ignoring');
+  }
+
   return {
     port: parseIntOrDefault(env.PORT, 8080),
-    host: (env.HOST || '0.0.0.0').trim(),
-    publicBaseUrl: stripTrailingSlash(env.PUBLIC_BASE_URL || ''),
-    accessToken: (env.ACCESS_TOKEN || '').trim(),
+    host,
+    publicBaseUrl,
+    accessToken,
+    accessTokenGenerated,
+    allowedHosts: String(env.ALLOWED_HOSTS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
 
     cacheDir,
     cacheCapBytes: capInfo.capBytes,
