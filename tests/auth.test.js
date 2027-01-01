@@ -199,7 +199,7 @@ describe('C1/L2 auth defaults and token generation', () => {
 });
 
 describe('M12 query-token restriction, 401 challenge, and purge origin guard', () => {
-  it('allows query tokens only on GET/HEAD /dl and SSE, and sends WWW-Authenticate on 401', async () => {
+  it('allows query tokens only on GET/HEAD SSE, keeps /dl public, and sends WWW-Authenticate on 401', async () => {
     const tmpDir = makeTempDir('fm-m12-');
     const hash = 'a'.repeat(40);
     const id = `${hash}-0`;
@@ -224,7 +224,6 @@ describe('M12 query-token restriction, 401 challenge, and purge origin guard', (
           body: JSON.stringify({ infoHash: 'b'.repeat(40) }),
         }],
         ['/api/cache/purge?token=secret-token', { method: 'POST' }],
-        [`/dl/${id}/movie.mp4?token=wrong`, {}],
         ['/api/events?token=wrong', {}],
       ]) {
         const res = await fetch(`${base}${url}`, opts);
@@ -232,11 +231,14 @@ describe('M12 query-token restriction, 401 challenge, and purge origin guard', (
         assert.match(res.headers.get('www-authenticate') || '', /^Bearer /);
       }
 
-      // Query token works on GET/HEAD /dl.
-      const getDl = await fetch(`${base}/dl/${id}/movie.mp4?token=secret-token`);
+      // /dl/* is public (direct download and streaming links are shareable without a token).
+      const getDl = await fetch(`${base}/dl/${id}/movie.mp4`);
       assert.equal(getDl.status, 200);
       assert.equal(await getDl.text(), '0123456789ABCDEF');
-      const headDl = await fetch(`${base}/dl/${id}/movie.mp4?token=secret-token`, { method: 'HEAD' });
+      const wrongTokenDl = await fetch(`${base}/dl/${id}/movie.mp4?token=wrong`);
+      assert.equal(wrongTokenDl.status, 200);
+      await wrongTokenDl.arrayBuffer();
+      const headDl = await fetch(`${base}/dl/${id}/movie.mp4`, { method: 'HEAD' });
       assert.equal(headDl.status, 200);
       const authDl = await fetch(`${base}/dl/${id}/movie.mp4`, { headers: authHeaders });
       assert.equal(authDl.status, 200);

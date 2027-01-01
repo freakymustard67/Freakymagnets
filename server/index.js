@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { isLoopbackHost, loadConfig, normalizePublicBaseUrl } from './config.js';
@@ -11,6 +10,7 @@ import { registerStremioRoutes } from './stremio.js';
 import { createHlsSigner, registerHlsProxyRoutes } from './hls-proxy.js';
 import { SseHub } from './sse.js';
 import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
+import { createSessionManager, sanitizeNextPath, timingSafeEqualStrings } from './session.js';
 import { isValidJobId } from './torrent-parser.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -103,36 +103,80 @@ export function derivePublicBaseUrl(req, configuredBaseUrl, { allowedHosts = [] 
   return `${proto}://localhost`;
 }
 
-function sha256(value) {
-  return crypto.createHash('sha256').update(String(value ?? '')).digest();
-}
+const FALLBACK_LOGIN_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Freakymagnets</title>
+</head>
+<body>
+<main>
+<h1>Sign in</h1>
+<p>The login page assets (public/login.html) are not installed on this server yet.</p>
+</main>
+</body>
+</html>
+`;
 
 function isQueryTokenAllowed(req) {
   const method = String(req.method || '').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') return false;
   const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
-  if (fullPath === '/api/events') return true;
-  return fullPath === '/dl' || fullPath.startsWith('/dl/');
+  // SSE clients (EventSource) cannot set headers; keep ?token= for GET /api/events.
+  // /dl/* is public and no longer needs a query token.
+  return fullPath === '/api/events';
 }
 
-function createAuthMiddleware(accessToken) {
+function isMutatingMethod(req) {
+  const method = String(req.method || '').toUpperCase();
+  return method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+}
+
+function isPublicApiPath(fullPath) {
+  return fullPath === '/api/health'
+    || fullPath === '/api/auth'
+    || fullPath.startsWith('/api/auth/');
+}
+
+function createAuthMiddleware({ accessToken, sessionManager, isSameOrigin }) {
   if (!accessToken) {
     return (_req, _res, next) => next();
   }
-  const expectedDigest = sha256(accessToken);
   return (req, res, next) => {
-    const authHeader = String(req.headers.authorization || '');
-    let provided = '';
-    if (/^Bearer\s+/i.test(authHeader)) {
-      provided = authHeader.replace(/^Bearer\s+/i, '').trim();
-    } else if (isQueryTokenAllowed(req) && typeof req.query?.token === 'string') {
-      provided = req.query.token.trim();
+    const fullPath = `${req.baseUrl || ''}${req.path || ''}`;
+    if (isPublicApiPath(fullPath)) {
+      next();
+      return;
     }
 
-    const valid = Boolean(provided) && crypto.timingSafeEqual(sha256(provided), expectedDigest);
-    if (!valid) {
+    const authHeader = String(req.headers.authorization || '');
+    let bearer = '';
+    if (/^Bearer\s+/i.test(authHeader)) {
+      bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    }
+    const bearerValid = Boolean(bearer) && timingSafeEqualStrings(bearer, accessToken);
+
+    let authMethod = '';
+    if (bearerValid) {
+      authMethod = 'bearer';
+    } else if (sessionManager.verifyRequest(req)) {
+      authMethod = 'session';
+    } else if (isQueryTokenAllowed(req) && typeof req.query?.token === 'string') {
+      const queryToken = req.query.token.trim();
+      if (queryToken && timingSafeEqualStrings(queryToken, accessToken)) {
+        authMethod = 'query';
+      }
+    }
+
+    if (!authMethod) {
       res.setHeader('WWW-Authenticate', 'Bearer realm="freakymagnets"');
       res.status(401).json({ error: 'Unauthorized: valid access token required' });
+      return;
+    }
+
+    if (authMethod === 'session' && isMutatingMethod(req) && !isSameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin request rejected' });
       return;
     }
     next();
@@ -311,13 +355,71 @@ export function createApp({
   // Strict JSON body limit
   app.use(express.json({ limit: '64kb' }));
 
-  const requireAuth = createAuthMiddleware(config.accessToken);
+  const authEnabled = Boolean(config.accessToken);
+  const sessionManager = createSessionManager({
+    accessToken: config.accessToken || '',
+    sessionSecret: config.sessionSecret || '',
+    ttlHours: config.sessionTtlHours,
+  });
+  const loginLimiter = createRateLimitMiddleware({
+    windowMs: 60_000,
+    max: config.rateLimitLoginPerMin ?? 5,
+    message: 'Too many login attempts',
+  });
+  const isSecureRequest = (req) => resolveRequestProto(req) === 'https';
+
+  const hasValidBearer = (req) => {
+    if (!authEnabled) return false;
+    const authHeader = String(req.headers.authorization || '');
+    if (!/^Bearer\s+/i.test(authHeader)) return false;
+    const provided = authHeader.replace(/^Bearer\s+/i, '').trim();
+    return Boolean(provided) && timingSafeEqualStrings(provided, config.accessToken);
+  };
+  const isRequestAuthenticated = (req) => {
+    if (!authEnabled) return true;
+    if (hasValidBearer(req)) return true;
+    return Boolean(sessionManager.verifyRequest(req));
+  };
+  const loginRedirectFor = (req) => `/login?next=${encodeURIComponent(sanitizeNextPath(req.originalUrl, '/'))}`;
+
+  // Public auth endpoints (registered before the /api auth guard)
+  app.get('/api/auth/session', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ authenticated: isRequestAuthenticated(req), authRequired: authEnabled });
+  });
+
+  app.post('/api/auth/login', loginLimiter, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!authEnabled) {
+      res.json({ ok: true, authRequired: false });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const provided = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!provided || !timingSafeEqualStrings(provided, config.accessToken)) {
+      res.status(401).json({ error: 'Invalid access token' });
+      return;
+    }
+    const remember = body.remember === true || body.remember === 'true' || body.remember === 1 || body.remember === '1';
+    const sessionToken = sessionManager.createToken({ remember });
+    res.setHeader('Set-Cookie', sessionManager.serializeCookie(sessionToken, {
+      remember,
+      secure: isSecureRequest(req),
+    }));
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Set-Cookie', sessionManager.clearCookie({ secure: isSecureRequest(req) }));
+    res.json({ ok: true });
+  });
 
   // Cheap public liveness check (exempt from ACCESS_TOKEN; no disk/cache walk)
   app.get('/api/health', healthLimiter, (_req, res) => {
     res.json({
       ok: true,
-      authRequired: Boolean(config.accessToken),
+      authRequired: authEnabled,
       uptimeSeconds: Math.floor(process.uptime()),
       jobsCount: leecher.jobs.size,
     });
@@ -326,9 +428,14 @@ export function createApp({
   app.use('/api', apiLimiter);
   app.use('/dl', dlLimiter);
 
-  // Protect remaining /api/* and /dl/* routes when ACCESS_TOKEN is configured
+  // Protect /api/* (except /api/health and /api/auth/*) when ACCESS_TOKEN is configured.
+  // /dl/*, /hls/* and /stremio/* stay public or keep their own token models.
+  const requireAuth = createAuthMiddleware({
+    accessToken: config.accessToken || '',
+    sessionManager,
+    isSameOrigin: (req) => isSameOriginRequest(req, config),
+  });
   app.use('/api', requireAuth);
-  app.use('/dl', requireAuth);
 
   // Discovery endpoints
   app.get('/api/catalog/:type/:catalogId', async (req, res, next) => {
@@ -586,10 +693,47 @@ export function createApp({
     res.status(404).json({ error: 'Download endpoint not found' });
   });
 
-  // Static frontend assets (revalidate so deploys never pair new HTML with stale JS/CSS)
+  // Login page (public; redirects to the app when already authenticated)
+  app.get(['/login', '/login/'], (req, res) => {
+    if (isRequestAuthenticated(req)) {
+      res.redirect(302, '/');
+      return;
+    }
+    const loginPath = path.join(publicDir, 'login.html');
+    if (fs.existsSync(loginPath)) {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      res.sendFile(loginPath, { dotfiles: "allow" });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.type('html').send(FALLBACK_LOGIN_HTML);
+  });
+
+  // Main app page guard: unauthenticated visitors are sent to /login?next=...
+  const mainPageGuard = (req, res, next) => {
+    if (authEnabled && !isRequestAuthenticated(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, loginRedirectFor(req));
+      return;
+    }
+    next();
+  };
+  const sendMainPage = (_req, res) => {
+    const indexPath = path.join(publicDir, 'index.html');
+    if (fs.existsSync(indexPath)) {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+      res.sendFile(indexPath, { dotfiles: "allow" });
+      return;
+    }
+    res.status(404).json({ error: 'Not found' });
+  };
+  app.get(['/', '/index.html'], mainPageGuard, sendMainPage);
+
+  // Static frontend assets (revalidate so deploys never pair new HTML with stale JS/CSS).
+  // Served without auth so login.html/login.css/login.js load before sign-in.
   if (fs.existsSync(publicDir)) {
     app.use(express.static(publicDir, {
-      index: 'index.html',
+      index: false,
       dotfiles: 'ignore',
       maxAge: 0,
       setHeaders: (res, filePath) => {
@@ -600,16 +744,21 @@ export function createApp({
     }));
   }
 
-  // SPA fallback
+  // SPA fallback (HTML shell is guarded when auth is enabled)
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       next();
       return;
     }
+    if (authEnabled && !isRequestAuthenticated(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, loginRedirectFor(req));
+      return;
+    }
     const indexPath = path.join(publicDir, 'index.html');
     if (fs.existsSync(indexPath)) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      res.sendFile(indexPath);
+      res.sendFile(indexPath, { dotfiles: "allow" });
       return;
     }
     res.status(404).json({ error: 'Not found' });

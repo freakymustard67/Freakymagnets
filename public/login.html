@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#090a0f" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Sign in to Freakymagnets — your self-hosted cinema leech studio."
+    />
+    <title>Sign in — Freakymagnets</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23fbbf24'/%3E%3Cstop offset='1' stop-color='%23f97316'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%2312141c'/%3E%3Cpath d='M9 9v8a7 7 0 0 0 14 0V9h-4v8a3 3 0 0 1-6 0V9H9Z' fill='url(%23g)'/%3E%3Crect x='9' y='7' width='4' height='3' rx='1' fill='%23f4f5f8'/%3E%3Crect x='19' y='7' width='4' height='3' rx='1' fill='%23f4f5f8'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/login.css" />
+    <script type="module" src="/login.js"></script>
+  </head>
+  <body class="login-page">
+    <div class="aurora" aria-hidden="true">
+      <span class="aurora-blob aurora-blob--amber"></span>
+      <span class="aurora-blob aurora-blob--ember"></span>
+      <span class="aurora-blob aurora-blob--violet"></span>
+      <span class="aurora-blob aurora-blob--sky"></span>
+    </div>
+    <div class="grain" aria-hidden="true"></div>
+
+    <div class="shell">
+      <section class="hero" aria-labelledby="heroTitle">
+        <div class="hero-field" aria-hidden="true">
+          <canvas id="fieldCanvas"></canvas>
+        </div>
+
+        <header class="hero-top">
+          <a class="brand" href="/login" aria-label="Freakymagnets">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
+                <path
+                  d="M8.5 10.5v7a7.5 7.5 0 0 0 15 0v-7h-4.2v7a3.3 3.3 0 0 1-6.6 0v-7H8.5Z"
+                  fill="url(#brandGrad)"
+                />
+                <rect x="8.5" y="7" width="4.2" height="3.2" rx="1" fill="#f8fafc" />
+                <rect x="19.3" y="7" width="4.2" height="3.2" rx="1" fill="#f8fafc" />
+                <defs>
+                  <linearGradient id="brandGrad" x1="8" y1="8" x2="24" y2="26" gradientUnits="userSpaceOnUse">
+                    <stop stop-color="#fbbf24" />
+                    <stop offset="1" stop-color="#f97316" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </span>
+            <span class="brand-name">Freaky<span class="brand-accent">magnets</span></span>
+          </a>
+          <span class="hero-badge">
+            <span class="hero-badge-dot" aria-hidden="true"></span>
+            Self-hosted cinema
+          </span>
+        </header>
+
+        <div class="hero-main">
+          <p class="hero-eyebrow">Your private streaming studio</p>
+          <h1 class="hero-title" id="heroTitle">
+            Every film,
+            <span class="hero-title-accent">pulled into your orbit.</span>
+          </h1>
+          <p class="hero-copy">
+            Torrentio, Comet, HDHub and DesiFlix results, leeched straight into your own cache and
+            streamed over direct HTTP.
+          </p>
+          <ul class="hero-points" role="list">
+            <li>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 5.5v13l12-6.5-12-6.5Z" />
+              </svg>
+              Direct HTTP streaming
+            </li>
+            <li>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="6" rx="7" ry="3" />
+                <path d="M5 6v6c0 1.66 3.13 3 7 3s7-1.34 7-3V6M5 12v6c0 1.66 3.13 3 7 3s7-1.34 7-3v-6" />
+              </svg>
+              Private LRU cache
+            </li>
+            <li>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.1 0l2-2A5 5 0 0 0 12 4l-1.1 1.1" />
+                <path d="M14 11a5 5 0 0 0-7.1 0l-2 2A5 5 0 0 0 12 20l1.1-1.1" />
+              </svg>
+              Shareable download links
+            </li>
+          </ul>
+        </div>
+
+        <div class="magnet-stage" id="magnetStage" aria-hidden="true">
+          <span class="magnet-halo"></span>
+          <span class="magnet-orbit magnet-orbit--outer"></span>
+          <span class="magnet-orbit magnet-orbit--inner"></span>
+          <svg class="magnet-figure" viewBox="-16 -14 64 58" fill="none">
+            <defs>
+              <linearGradient id="magnetGrad" x1="8" y1="6" x2="25" y2="27" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#fbbf24" />
+                <stop offset="0.55" stop-color="#f59e0b" />
+                <stop offset="1" stop-color="#f97316" />
+              </linearGradient>
+              <linearGradient id="magnetCap" x1="0" y1="0" x2="0" y2="1">
+                <stop stop-color="#ffffff" />
+                <stop offset="1" stop-color="#cbd5e1" />
+              </linearGradient>
+              <linearGradient id="fieldArc" x1="0" y1="0" x2="0" y2="1">
+                <stop stop-color="#fbbf24" stop-opacity="0" />
+                <stop offset="0.45" stop-color="#fbbf24" stop-opacity="0.85" />
+                <stop offset="1" stop-color="#38bdf8" stop-opacity="0" />
+              </linearGradient>
+            </defs>
+            <g class="field-arcs" stroke="url(#fieldArc)" stroke-width="0.68" stroke-linecap="round">
+              <path class="field-arc field-arc--1" d="M8.5 9 C -4 11, -4 24, 12 25" />
+              <path class="field-arc field-arc--2" d="M8.5 7 C -9 10, -9 28, 16 29" />
+              <path class="field-arc field-arc--3" d="M23.5 9 C 36 11, 36 24, 20 25" />
+              <path class="field-arc field-arc--4" d="M23.5 7 C 41 10, 41 28, 16 29" />
+            </g>
+            <path
+              d="M8.5 10.5v7a7.5 7.5 0 0 0 15 0v-7h-4.2v7a3.3 3.3 0 0 1-6.6 0v-7H8.5Z"
+              fill="url(#magnetGrad)"
+            />
+            <rect x="8.5" y="7" width="4.2" height="3.2" rx="1" fill="url(#magnetCap)" />
+            <rect x="19.3" y="7" width="4.2" height="3.2" rx="1" fill="url(#magnetCap)" />
+            <path d="M11.1 13.4v4.2" stroke="rgba(255,255,255,0.5)" stroke-width="0.85" stroke-linecap="round" />
+          </svg>
+        </div>
+
+        <footer class="hero-foot">
+          <span><kbd>Enter</kbd> unlocks</span>
+          <span class="hero-foot-sep" aria-hidden="true">·</span>
+          <span><kbd>Esc</kbd> clears an error</span>
+        </footer>
+      </section>
+
+      <main class="auth-pane">
+        <div class="auth-glow" aria-hidden="true"></div>
+
+        <section class="login-card" id="loginCard" aria-labelledby="loginTitle">
+          <div class="card-shine" aria-hidden="true"></div>
+
+          <div class="card-head">
+            <span class="card-badge" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.5" />
+                <path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7" />
+                <circle cx="12" cy="15.2" r="1.35" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
+            <p class="card-eyebrow">Secure access</p>
+            <h2 class="card-title" id="loginTitle">Welcome back</h2>
+            <p class="card-subtitle">Enter your access token to unlock your studio.</p>
+          </div>
+
+          <div class="form-alert" id="formAlert" role="alert" aria-live="assertive" aria-atomic="true" hidden>
+            <span class="alert-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7.6v5.1" />
+                <circle cx="12" cy="16.1" r="0.9" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
+            <div class="alert-copy">
+              <p class="alert-title" id="formAlertTitle"></p>
+              <p class="alert-detail" id="formAlertDetail" hidden></p>
+            </div>
+          </div>
+          <p class="sr-only" id="srStatus" role="status" aria-live="polite"></p>
+
+          <form class="login-form" id="loginForm" data-state="idle" novalidate>
+            <div class="field">
+              <div class="field-top">
+                <label class="field-label" for="tokenInput">Access token</label>
+                <span class="field-hint" id="tokenHelp">ACCESS_TOKEN on your server</span>
+              </div>
+              <div class="input-shell" id="inputShell">
+                <span class="input-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="7.5" cy="15.5" r="4.5" />
+                    <path d="m10.7 12.3 8.3-8.3M16 7l3 3M13 10l2 2" />
+                  </svg>
+                </span>
+                <input
+                  class="token-input"
+                  id="tokenInput"
+                  name="token"
+                  type="password"
+                  placeholder="Paste your access token"
+                  autocomplete="current-password"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                  aria-describedby="tokenHelp"
+                  required
+                />
+                <button
+                  class="reveal-btn"
+                  id="revealBtn"
+                  type="button"
+                  aria-label="Show access token"
+                  aria-pressed="false"
+                  title="Show token"
+                >
+                  <svg class="reveal-icon reveal-icon--eye" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg class="reveal-icon reveal-icon--eye-off" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 3.5 20.5 20.5" />
+                    <path d="M10.6 6.1A9.7 9.7 0 0 1 12 6c6 0 9.5 6 9.5 6a16.8 16.8 0 0 1-3.2 3.9M6.6 6.7C3.9 8.5 2.5 12 2.5 12S6 18 12 18c1.5 0 2.8-.4 4-1" />
+                    <path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
+                  </svg>
+                </button>
+              </div>
+              <p class="caps-hint" id="capsHint" role="status" hidden>
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 11 6-6 6 6M8.5 9.5V18h7V9.5" />
+                </svg>
+                Caps Lock is on — tokens are case-sensitive.
+              </p>
+            </div>
+
+            <div class="remember-row">
+              <label class="switch" for="rememberInput">
+                <input
+                  class="switch-input"
+                  id="rememberInput"
+                  name="remember"
+                  type="checkbox"
+                  role="switch"
+                  aria-describedby="rememberHelp"
+                  checked
+                />
+                <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                <span class="switch-label">Keep me signed in</span>
+              </label>
+              <span class="remember-note" id="rememberHelp">7 days on this device</span>
+            </div>
+
+            <button class="submit-btn" id="submitBtn" type="submit">
+              <span class="submit-content">
+                <span class="submit-label" id="submitLabel">Unlock studio</span>
+                <span class="submit-spinner" aria-hidden="true"></span>
+                <svg class="submit-icon submit-icon--arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14M13 6l6 6-6 6" />
+                </svg>
+                <svg class="submit-icon submit-icon--check" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m5 12.5 4.2 4.2L19 7" />
+                </svg>
+                <svg class="submit-icon submit-icon--clock" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 7.2V12l3.1 1.9" />
+                </svg>
+              </span>
+            </button>
+          </form>
+
+          <div class="card-foot">
+            <span class="foot-item">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5" y="10.5" width="14" height="9.5" rx="2.2" />
+                <path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5" />
+              </svg>
+              HttpOnly session cookie
+            </span>
+            <span class="server-status" id="serverStatus" data-state="checking">
+              <span class="status-dot" aria-hidden="true"></span>
+              <span id="serverStatusText">Checking server…</span>
+            </span>
+          </div>
+        </section>
+
+        <p class="pane-footnote">Freakymagnets · your media stays on your server</p>
+      </main>
+    </div>
+
+    <div class="redirect-veil" id="redirectVeil" hidden>
+      <div class="redirect-card" role="status" aria-live="polite">
+        <span class="redirect-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m5 12.5 4.2 4.2L19 7" />
+          </svg>
+          <span class="redirect-ring"></span>
+        </span>
+        <p class="redirect-title" id="redirectTitle">You're already signed in</p>
+        <p class="redirect-detail" id="redirectDetail">Opening your studio…</p>
+        <span class="redirect-bar" aria-hidden="true"><span></span></span>
+      </div>
+    </div>
+
+    <noscript>
+      <div class="noscript-note">
+        JavaScript is required to sign in to Freakymagnets. Enable it and reload this page.
+      </div>
+    </noscript>
+  </body>
+</html>
