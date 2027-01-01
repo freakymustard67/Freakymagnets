@@ -43,6 +43,8 @@ export class DiskCacheManager {
     this.maintenanceIntervalMs = maintenanceIntervalMs;
 
     this.entries = new Map();
+    this.usedBytes = 0;
+    this.diskStatsCache = null;
     this.saveTimer = null;
     this.saveRetryTimer = null;
     this.saveRetryDelayMs = 0;
@@ -60,6 +62,7 @@ export class DiskCacheManager {
       this._cleanupOrphans();
     }
     this._reconcileDiskSizes();
+    this.usedBytes = measureAllocatedDirBytes(this.cacheDir, { ignoreMeta: true });
     this.saveSync();
 
     if (this.maintenanceIntervalMs > 0 && !this.maintenanceTimer) {
@@ -322,6 +325,18 @@ export class DiskCacheManager {
     }
     const now = Date.now();
     const existing = this.entries.get(data.id);
+    const prevSize = existing?.sizeBytes ?? 0;
+
+    let sizeBytes = data.sizeBytes !== undefined
+      ? Math.max(0, Math.floor(Number(data.sizeBytes) || 0))
+      : (existing?.sizeBytes ?? 0);
+    if (!existing) {
+      const entryDir = this.resolveEntryDir(data.id);
+      if (entryDir) {
+        sizeBytes = measureAllocatedDirBytes(entryDir, { ignoreMeta: false });
+      }
+    }
+
     const entry = {
       id: data.id,
       infoHash: data.infoHash ?? existing?.infoHash ?? '',
@@ -337,9 +352,7 @@ export class DiskCacheManager {
       imdbId: data.imdbId !== undefined ? data.imdbId : (existing?.imdbId ?? ''),
       season: data.season !== undefined ? data.season : (existing?.season ?? null),
       episode: data.episode !== undefined ? data.episode : (existing?.episode ?? null),
-      sizeBytes: data.sizeBytes !== undefined
-        ? Math.max(0, Math.floor(Number(data.sizeBytes) || 0))
-        : (existing?.sizeBytes ?? 0),
+      sizeBytes,
       status: data.status ?? existing?.status ?? 'resolving',
       error: data.error !== undefined
         ? (typeof data.error === 'string' && data.error ? data.error : null)
@@ -349,6 +362,10 @@ export class DiskCacheManager {
     };
 
     this.entries.set(entry.id, entry);
+    if (this.initialized) {
+      const delta = entry.sizeBytes - prevSize;
+      if (delta !== 0) this.usedBytes = Math.max(0, this.usedBytes + delta);
+    }
     this.scheduleSave();
     return entry;
   }
@@ -362,7 +379,22 @@ export class DiskCacheManager {
   }
 
   getUsedBytes() {
-    return measureAllocatedDirBytes(this.cacheDir, { ignoreMeta: true });
+    return this.usedBytes;
+  }
+
+  refreshUsedBytes() {
+    this.usedBytes = measureAllocatedDirBytes(this.cacheDir, { ignoreMeta: true });
+    return this.usedBytes;
+  }
+
+  _getDiskStatsCached(maxAgeMs = 5000) {
+    const now = Date.now();
+    if (this.diskStatsCache && now - this.diskStatsCache.at < maxAgeMs) {
+      return this.diskStatsCache.value;
+    }
+    const value = detectDiskStats(this.cacheDir);
+    this.diskStatsCache = { at: now, value };
+    return value;
   }
 
   getDiskStats() {
@@ -386,7 +418,7 @@ export class DiskCacheManager {
   }
 
   getStats({ includeEntries = false } = {}) {
-    const disk = detectDiskStats(this.cacheDir);
+    const disk = this._getDiskStatsCached();
     const usedBytes = this.getUsedBytes();
     const capBytes = this.capBytes;
     const stats = {
@@ -402,9 +434,7 @@ export class DiskCacheManager {
       utilization: capBytes > 0 ? Math.min(1, Number((usedBytes / capBytes).toFixed(4))) : 0,
     };
     if (includeEntries) {
-      const entries = this.listEntries();
-      stats.entries = entries;
-      stats.items = entries;
+      stats.entries = this.listEntries();
     }
     return stats;
   }
@@ -425,7 +455,8 @@ export class DiskCacheManager {
     let freeDiskBytes = disk.freeDiskBytes;
 
     const needsEviction = () =>
-      usedBytes + neededIncoming > this.capBytes || freeDiskBytes < this.minFreeDiskBytes;
+      usedBytes + neededIncoming > this.capBytes ||
+      freeDiskBytes < this.minFreeDiskBytes + neededIncoming;
 
     if (!needsEviction()) {
       return { evicted: [], usedBytes, freeDiskBytes };
@@ -453,7 +484,7 @@ export class DiskCacheManager {
       if (!needsEviction()) break;
       const freedBytes = this.removeEntry(candidate.id, { notify: true });
       usedBytes = this.getUsedBytes();
-      freeDiskBytes = detectDiskStats(this.cacheDir).freeDiskBytes;
+      freeDiskBytes += Math.max(0, freedBytes);
       if (!this.entries.has(candidate.id)) {
         evicted.push({ id: candidate.id, freedBytes, status: candidate.status });
       }
@@ -466,13 +497,15 @@ export class DiskCacheManager {
     return {
       evicted,
       usedBytes: this.getUsedBytes(),
-      freeDiskBytes: detectDiskStats(this.cacheDir).freeDiskBytes,
+      freeDiskBytes,
     };
   }
 
   removeEntry(id, { notify = false } = {}) {
     if (!isValidJobId(id)) return 0;
     const entryDir = this.resolveEntryDir(id);
+    const entryBefore = this.entries.get(id);
+    const trackedBefore = entryBefore?.sizeBytes ?? 0;
     let freedBytes = 0;
 
     if (entryDir && fs.existsSync(entryDir)) {
@@ -486,9 +519,9 @@ export class DiskCacheManager {
       const remainingBytes = stillExists ? measureAllocatedDirBytes(entryDir, { ignoreMeta: false }) : 0;
       freedBytes = Math.max(0, beforeBytes - remainingBytes);
       if (stillExists) {
-        const entry = this.entries.get(id);
-        if (entry && entry.sizeBytes !== remainingBytes) {
-          entry.sizeBytes = remainingBytes;
+        if (entryBefore && entryBefore.sizeBytes !== remainingBytes) {
+          entryBefore.sizeBytes = remainingBytes;
+          this.usedBytes = Math.max(0, this.usedBytes + (remainingBytes - trackedBefore));
           this.scheduleSave();
         }
         return freedBytes;
@@ -497,6 +530,7 @@ export class DiskCacheManager {
 
     const existed = this.entries.delete(id);
     if (existed) {
+      this.usedBytes = Math.max(0, this.usedBytes - trackedBefore);
       this.scheduleSave();
       if (notify && typeof this.onEvict === 'function') {
         try {

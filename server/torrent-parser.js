@@ -1,3 +1,4 @@
+import net from 'node:net';
 import path from 'node:path';
 
 export const DEFAULT_TRACKERS = Object.freeze([
@@ -36,6 +37,108 @@ const MIME_MAP = Object.freeze({
 });
 
 export const VIDEO_EXTENSIONS = new Set(['.mkv', '.mp4', '.m4v', '.webm', '.avi', '.mov', '.ts']);
+
+export const MAX_TRACKERS = 20;
+
+function isPrivateIpv4(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateIpv6(ip) {
+  let addr = String(ip || '').toLowerCase().split('%')[0];
+  if (!addr) return true;
+  if (addr === '::1' || addr === '::') return true;
+  if (addr.startsWith('::ffff:')) {
+    const rest = addr.slice('::ffff:'.length);
+    if (net.isIP(rest) === 4) return isPrivateIpv4(rest);
+    const hextets = rest.split(':');
+    if (hextets.length === 2) {
+      const hi = Number.parseInt(hextets[0], 16);
+      const lo = Number.parseInt(hextets[1], 16);
+      if (Number.isInteger(hi) && Number.isInteger(lo)) {
+        const ipv4 = `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+        return isPrivateIpv4(ipv4);
+      }
+    }
+  }
+  if (/^f[cd]/.test(addr)) return true;
+  if (/^fe[89ab]/.test(addr)) return true;
+  if (addr.startsWith('ff')) return true;
+  return false;
+}
+
+/**
+ * True when a tracker hostname points at loopback, private, link-local,
+ * unique-local, multicast, unspecified, or local-only names.
+ */
+export function isPrivateTrackerHost(hostname) {
+  let host = String(hostname || '').toLowerCase().trim();
+  if (!host) return true;
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.home.arpa')
+  ) {
+    return true;
+  }
+  const ipType = net.isIP(host);
+  if (ipType === 4) return isPrivateIpv4(host);
+  if (ipType === 6) return isPrivateIpv6(host);
+  return false;
+}
+
+/**
+ * Validate a tracker URL against scheme, host safety, and an optional allowlist.
+ * When `allowlist` is non-empty only entries matching its URLs/hosts are allowed.
+ */
+export function isAllowedTrackerUrl(raw, { allowlist = [] } = {}) {
+  const candidate = String(raw || '').trim();
+  if (!candidate || !/^(udp|http|https|wss|ws):\/\//i.test(candidate)) return false;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return false;
+  }
+  if (!parsed.hostname) return false;
+  if (parsed.username || parsed.password) return false;
+  if (isPrivateTrackerHost(parsed.hostname)) return false;
+
+  if (Array.isArray(allowlist) && allowlist.length > 0) {
+    const allowed = allowlist.some((entry) => {
+      const item = String(entry || '').trim();
+      if (!item) return false;
+      if (item.includes('://')) {
+        try {
+          const allowedUrl = new URL(item);
+          return allowedUrl.protocol === parsed.protocol && allowedUrl.host.toLowerCase() === parsed.host.toLowerCase();
+        } catch {
+          return false;
+        }
+      }
+      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      return item.toLowerCase() === bareHost;
+    });
+    if (!allowed) return false;
+  }
+  return true;
+}
 
 /**
  * Convert a 32-char RFC 4648 base32 string into a 40-char lowercase hex string.
@@ -212,7 +315,7 @@ export function isVideoFilename(name) {
 /**
  * Build a magnet URI with validated infoHash, optional display name, and deduplicated trackers.
  */
-export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
+export function buildMagnet({ infoHash, name = '', trackers = [], allowlist = [] } = {}) {
   const hash = normalizeInfoHash(infoHash);
   const parts = [`xt=urn:btih:${hash}`];
 
@@ -225,9 +328,10 @@ export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
   for (const tracker of [...trackers, ...DEFAULT_TRACKERS]) {
     const trimmed = String(tracker || '').trim();
     if (!trimmed || seenTrackers.has(trimmed)) continue;
-    if (!/^(udp|http|https|wss|ws):\/\//i.test(trimmed)) continue;
+    if (!isAllowedTrackerUrl(trimmed, { allowlist })) continue;
     seenTrackers.add(trimmed);
     parts.push(`tr=${safeEncodeURIComponent(trimmed)}`);
+    if (seenTrackers.size >= MAX_TRACKERS) break;
   }
 
   return `magnet:?${parts.join('&')}`;
@@ -235,9 +339,11 @@ export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
 
 /**
  * Safely parse a user-supplied magnet: URI.
- * Extracts normalized lowercase hex infoHash, display name, and tracker URLs.
+ * Extracts normalized lowercase hex infoHash, display name, and validated tracker URLs.
+ * Private/loopback/link-local trackers are dropped; a non-empty allowlist restricts
+ * which trackers survive.
  */
-export function parseMagnet(magnetUri) {
+export function parseMagnet(magnetUri, { allowlist = [] } = {}) {
   const raw = String(magnetUri || '').trim();
   if (!/^magnet:\?/i.test(raw)) {
     throw new Error('Invalid magnet URI: must start with "magnet:?"');
@@ -266,16 +372,17 @@ export function parseMagnet(magnetUri) {
   for (const tr of params.getAll('tr')) {
     const cleaned = String(tr || '').trim();
     if (!cleaned || seen.has(cleaned)) continue;
-    if (!/^(udp|http|https|wss|ws):\/\//i.test(cleaned)) continue;
+    if (!isAllowedTrackerUrl(cleaned, { allowlist })) continue;
     seen.add(cleaned);
     trackers.push(cleaned);
+    if (trackers.length >= MAX_TRACKERS) break;
   }
 
   return {
     infoHash,
     name: dn,
     trackers,
-    magnet: buildMagnet({ infoHash, name: dn, trackers }),
+    magnet: buildMagnet({ infoHash, name: dn, trackers, allowlist }),
   };
 }
 
@@ -478,7 +585,7 @@ export function parseStreamEntry(raw, { defaultTitle = '' } = {}) {
   const seeders = parseSeeders(rawTitle) || parseSeeders(rawName);
   const provider = parseProvider(rawName, rawTitle);
   const languages = parseLanguages(combined);
-  const extraTrackers = extractTrackersFromSources(raw.sources);
+  const extraTrackers = extractTrackersFromSources(raw.sources).filter((t) => isAllowedTrackerUrl(t));
 
   const magnet = buildMagnet({
     infoHash,

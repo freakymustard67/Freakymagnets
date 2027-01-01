@@ -7,6 +7,8 @@ import { loadConfig } from './config.js';
 import { DiskCacheManager } from './cache.js';
 import { UpstreamClient, UpstreamValidationError } from './upstream.js';
 import { LeecherManager } from './leecher.js';
+import { SseHub } from './sse.js';
+import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
 import { isValidJobId } from './torrent-parser.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -91,8 +93,76 @@ export function createApp({
     uploadLimit: config.uploadLimit,
     metadataTimeoutMs: config.metadataTimeoutMs,
     stallTimeoutMs: config.stallTimeoutMs ?? 120_000,
+    maxConcurrentJobs: config.maxConcurrentJobs ?? 4,
+    maxJobBytes: config.maxJobBytes ?? 0,
+    trackerAllowlist: config.trackerAllowlist ?? [],
+    maxConcurrentStreams: config.maxConcurrentStreams ?? 16,
+    streamIdleTimeoutMs: config.streamIdleTimeoutMs ?? 120_000,
     webTorrentFactory,
   }).init();
+
+  const sseHub = new SseHub({
+    buildSnapshot: (baseUrl) => JSON.stringify({
+      jobs: leecher.listJobs(baseUrl),
+      cache: cache.getStats({ includeEntries: true }),
+    }),
+    intervalMs: config.sseIntervalMs ?? SSE_INTERVAL_MS,
+    heartbeatMs: SSE_HEARTBEAT_MS,
+    maxClients: config.maxSseClients ?? 16,
+  });
+
+  const healthLimiter = createRateLimitMiddleware({
+    max: config.rateLimitHealthPerMin ?? 240,
+    message: 'Too many health check requests',
+  });
+  const apiLimiter = createRateLimitMiddleware({
+    max: config.rateLimitApiPerMin ?? 240,
+    message: 'Too many API requests',
+  });
+  const leechLimiter = createRateLimitMiddleware({
+    max: config.rateLimitLeechPerMin ?? 30,
+    message: 'Too many leech requests',
+  });
+  const dlLimiter = createRateLimitMiddleware({
+    max: config.rateLimitDlPerMin ?? 600,
+    message: 'Too many download requests',
+  });
+  const sseLimiter = createRateLimitMiddleware({
+    max: config.rateLimitSsePerMin ?? 30,
+    message: 'Too many event stream connections',
+  });
+
+  const maxStreamsPerIp = config.maxStreamsPerIp ?? 4;
+  const activeStreamsByIp = new Map();
+  const streamConcurrencyMiddleware = (req, res, next) => {
+    if (req.method === 'HEAD' || !(maxStreamsPerIp > 0)) {
+      next();
+      return;
+    }
+    const key = rateLimitKey(req);
+    const active = activeStreamsByIp.get(key) || 0;
+    if (active >= maxStreamsPerIp) {
+      res.setHeader('Retry-After', '2');
+      res.status(429).json({
+        error: `Too many concurrent streams from this client (max ${maxStreamsPerIp})`,
+        code: 'STREAM_LIMIT_IP',
+      });
+      return;
+    }
+    activeStreamsByIp.set(key, active + 1);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      const nextCount = (activeStreamsByIp.get(key) || 1) - 1;
+      if (nextCount <= 0) activeStreamsByIp.delete(key);
+      else activeStreamsByIp.set(key, nextCount);
+    };
+    res.on('finish', release);
+    res.on('close', release);
+    res.on('error', release);
+    next();
+  };
 
   const app = express();
   app.disable('x-powered-by');
@@ -110,18 +180,18 @@ export function createApp({
 
   const requireAuth = createAuthMiddleware(config.accessToken);
 
-  // Public health check (exempt from ACCESS_TOKEN)
-  app.get('/api/health', (_req, res) => {
-    const cacheStats = cache.getStats();
+  // Cheap public liveness check (exempt from ACCESS_TOKEN; no disk/cache walk)
+  app.get('/api/health', healthLimiter, (_req, res) => {
     res.json({
       ok: true,
-      nodeVersion: process.version,
-      uptimeSeconds: Math.floor(process.uptime()),
       authRequired: Boolean(config.accessToken),
-      cache: cacheStats,
+      uptimeSeconds: Math.floor(process.uptime()),
       jobsCount: leecher.jobs.size,
     });
   });
+
+  app.use('/api', apiLimiter);
+  app.use('/dl', dlLimiter);
 
   // Protect remaining /api/* and /dl/* routes when ACCESS_TOKEN is configured
   app.use('/api', requireAuth);
@@ -168,7 +238,7 @@ export function createApp({
   });
 
   // Leech / Job endpoints
-  app.post('/api/leech', async (req, res, next) => {
+  app.post('/api/leech', leechLimiter, async (req, res, next) => {
     try {
       const body = req.body;
       if (!body || typeof body !== 'object') {
@@ -234,65 +304,15 @@ export function createApp({
     });
   });
 
-  // SSE live updates
-  app.get('/api/events', (req, res) => {
-    const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
-
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Accel-Buffering', 'no');
-    if (typeof res.flushHeaders === 'function') res.flushHeaders();
-
-    let stateTimer = null;
-    let heartbeatTimer = null;
-    const stopTimers = () => {
-      if (stateTimer) {
-        clearInterval(stateTimer);
-        stateTimer = null;
-      }
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-        heartbeatTimer = null;
-      }
-    };
-
-    const sendSnapshot = () => {
-      if (res.writableEnded || res.destroyed) {
-        stopTimers();
-        return;
-      }
-      try {
-        const payload = JSON.stringify({
-          jobs: leecher.listJobs(baseUrl),
-          cache: cache.getStats({ includeEntries: true }),
-        });
-        res.write(`event: state\ndata: ${payload}\n\n`);
-      } catch (err) {
-        console.error('[server] SSE snapshot error:', err?.message || err);
-        stopTimers();
-        if (!res.writableEnded) res.end();
-      }
-    };
-
-    sendSnapshot();
-    if (!res.writableEnded && !res.destroyed) {
-      stateTimer = setInterval(sendSnapshot, SSE_INTERVAL_MS);
-      heartbeatTimer = setInterval(() => {
-        if (res.writableEnded || res.destroyed) {
-          stopTimers();
-          return;
-        }
-        try {
-          res.write(': heartbeat\n\n');
-        } catch (err) {
-          console.error('[server] SSE heartbeat error:', err?.message || err);
-          stopTimers();
-        }
-      }, SSE_HEARTBEAT_MS);
+  // SSE live updates (shared snapshot timer, capped clients, backpressure-aware)
+  app.get('/api/events', sseLimiter, (req, res) => {
+    if (sseHub.isFull()) {
+      res.setHeader('Retry-After', '5');
+      res.status(503).json({ error: 'Too many concurrent event stream clients', code: 'SSE_LIMIT' });
+      return;
     }
-
-    req.on('close', stopTimers);
+    const baseUrl = derivePublicBaseUrl(req, config.publicBaseUrl);
+    sseHub.addClient(req, res, baseUrl);
   });
 
   // Cache endpoints
@@ -332,8 +352,8 @@ export function createApp({
     leecher.streamJob(req.params.id, req, res, { download }).catch(next);
   };
 
-  app.route('/dl/:id').get(handleStream).head(handleStream);
-  app.route('/dl/:id/:filename').get(handleStream).head(handleStream);
+  app.route('/dl/:id').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
+  app.route('/dl/:id/:filename').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
 
   // Unknown API / DL routes return JSON 404 (never SPA index.html)
   app.use('/api', (_req, res) => {
@@ -387,6 +407,9 @@ export function createApp({
     if (statusCode >= 500) {
       console.error('[server] error:', err?.message || err);
     }
+    if (statusCode === 429) {
+      res.setHeader('Retry-After', String(err?.retryAfterSeconds || 5));
+    }
     const body = {
       error: statusCode >= 500 ? 'Internal server error' : (err?.message || 'Request failed'),
     };
@@ -399,7 +422,14 @@ export function createApp({
     res.status(statusCode).json(body);
   });
 
-  return { app, cache, upstream, leecher, config };
+  return { app, cache, upstream, leecher, config, sseHub };
+}
+
+export function applyServerTimeouts(server, config = {}) {
+  server.requestTimeout = config.requestTimeoutMs ?? 60_000;
+  server.headersTimeout = config.headersTimeoutMs ?? 30_000;
+  server.keepAliveTimeout = config.keepAliveTimeoutMs ?? 65_000;
+  return server;
 }
 
 function isMainModule() {
@@ -408,7 +438,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const { app, leecher, config } = createApp();
+  const { app, leecher, config, sseHub } = createApp();
   const server = app.listen(config.port, config.host, () => {
     const capGb = (config.cacheCapBytes / (1024 ** 3)).toFixed(2);
     console.log(
@@ -416,12 +446,14 @@ if (isMainModule()) {
       `(cache: ${config.cacheDir}, cap: ${capGb} GiB, auth: ${config.accessToken ? 'enabled' : 'disabled'})`,
     );
   });
+  applyServerTimeouts(server, config);
 
   let shuttingDown = false;
   const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[server] received ${signal}, shutting down gracefully...`);
+    sseHub.closeAll();
     server.close();
     try {
       await leecher.shutdown();

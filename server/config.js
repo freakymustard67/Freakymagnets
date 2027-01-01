@@ -273,6 +273,31 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     uploadLimit: uploadLimitRaw > 0 ? uploadLimitRaw : -1,
     metadataTimeoutMs: Math.max(5000, parseIntOrDefault(env.METADATA_TIMEOUT_MS, 90000)),
     stallTimeoutMs: Math.max(5000, parseIntOrDefault(env.STALL_TIMEOUT_MS, 120000)),
+
+    maxConcurrentJobs: Math.min(100, Math.max(1, parseIntOrDefault(env.MAX_CONCURRENT_JOBS, 4))),
+    maxJobBytes: Math.max(0, parseIntOrDefault(env.MAX_JOB_BYTES, 0)),
+    trackerAllowlist: String(env.TRACKER_ALLOWLIST || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+
+    maxSseClients: Math.min(200, Math.max(1, parseIntOrDefault(env.MAX_SSE_CLIENTS, 16))),
+    sseIntervalMs: Math.max(200, parseIntOrDefault(env.SSE_INTERVAL_MS, 1500)),
+    rateLimitLeechPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_LEECH_PER_MIN, 30)),
+    rateLimitApiPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_API_PER_MIN, 240)),
+    rateLimitDlPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_DL_PER_MIN, 600)),
+    rateLimitSsePerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_SSE_PER_MIN, 30)),
+    rateLimitHealthPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_HEALTH_PER_MIN, 240)),
+
+    maxConcurrentStreams: Math.min(1000, Math.max(1, parseIntOrDefault(env.MAX_CONCURRENT_STREAMS, 16))),
+    maxStreamsPerIp: Math.min(100, Math.max(1, parseIntOrDefault(env.MAX_STREAMS_PER_IP, 4))),
+    streamIdleTimeoutMs: (() => {
+      const parsed = parseIntOrDefault(env.STREAM_IDLE_TIMEOUT_MS, 120000);
+      return parsed <= 0 ? 0 : Math.max(1000, parsed);
+    })(),
+    requestTimeoutMs: Math.max(1000, parseIntOrDefault(env.REQUEST_TIMEOUT_MS, 60000)),
+    headersTimeoutMs: Math.max(1000, parseIntOrDefault(env.HEADERS_TIMEOUT_MS, 30000)),
+    keepAliveTimeoutMs: Math.max(1000, parseIntOrDefault(env.KEEPALIVE_TIMEOUT_MS, 65000)),
   };
 }
 

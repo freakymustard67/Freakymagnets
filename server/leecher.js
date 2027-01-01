@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildMagnet,
+  formatBytes,
   isValidInfoHash,
   isValidJobId,
   isVideoFilename,
@@ -67,6 +68,11 @@ export class LeecherManager {
     metadataTimeoutMs = 90_000,
     stallTimeoutMs = 120_000,
     progressIntervalMs = 1000,
+    maxConcurrentJobs = 4,
+    maxJobBytes = 0,
+    trackerAllowlist = [],
+    maxConcurrentStreams = 16,
+    streamIdleTimeoutMs = 120_000,
     webTorrentFactory = null,
   }) {
     this.cache = cache;
@@ -76,6 +82,11 @@ export class LeecherManager {
     this.metadataTimeoutMs = metadataTimeoutMs;
     this.stallTimeoutMs = stallTimeoutMs;
     this.progressIntervalMs = progressIntervalMs;
+    this.maxConcurrentJobs = maxConcurrentJobs;
+    this.maxJobBytes = maxJobBytes;
+    this.trackerAllowlist = Array.isArray(trackerAllowlist) ? trackerAllowlist : [];
+    this.maxConcurrentStreams = maxConcurrentStreams;
+    this.streamIdleTimeoutMs = streamIdleTimeoutMs;
     this.webTorrentFactory = webTorrentFactory;
 
     this.clients = new Set();
@@ -247,6 +258,21 @@ export class LeecherManager {
     return (this.activeStreamCounts.get(id) || 0) > 0;
   }
 
+  _activeStreamTotal() {
+    let total = 0;
+    for (const count of this.activeStreamCounts.values()) total += count;
+    return total;
+  }
+
+  _ensureStreamCapacity(res) {
+    if (this.maxConcurrentStreams > 0 && this._activeStreamTotal() >= this.maxConcurrentStreams) {
+      res.setHeader('Retry-After', '2');
+      res.status(503).json({ error: 'Too many concurrent streams', code: 'STREAM_LIMIT' });
+      return false;
+    }
+    return true;
+  }
+
   _incrementStream(id) {
     this.activeStreamCounts.set(id, (this.activeStreamCounts.get(id) || 0) + 1);
   }
@@ -402,6 +428,72 @@ export class LeecherManager {
     return pool.reduce((best, candidate) => (candidate.length > best.length ? candidate : best), pool[0]);
   }
 
+  _reservedBytesForOthers(excludeId) {
+    let reserved = 0;
+    for (const [id, job] of this.jobs.entries()) {
+      if (id === excludeId) continue;
+      if (job.status !== 'downloading' && job.status !== 'resolving') continue;
+      const total = job.totalBytes || 0;
+      if (total <= 0) continue;
+      reserved += Math.max(0, total - (job.downloadedBytes || 0));
+    }
+    return reserved;
+  }
+
+  /**
+   * Reject a target file before any piece is downloaded when it cannot fit in
+   * the cache cap, the per-job limit, or free disk after LRU eviction and
+   * reservations for other active downloads.
+   */
+  _admitTargetFile(job, targetFile) {
+    const fileSize = targetFile.length || 0;
+    if (fileSize <= 0) return true;
+
+    if (this.maxJobBytes > 0 && fileSize > this.maxJobBytes) {
+      this._failJob(
+        job,
+        `File is too large (${formatBytes(fileSize)}); maximum per-job size is ${formatBytes(this.maxJobBytes)}.`,
+      );
+      return false;
+    }
+
+    const cap = this.cache.capBytes;
+    if (cap > 0 && fileSize > cap) {
+      this._failJob(
+        job,
+        `File is too large to cache (${formatBytes(fileSize)}); cache cap is ${formatBytes(cap)}.`,
+      );
+      return false;
+    }
+
+    const remaining = Math.max(0, fileSize - (targetFile.downloaded || 0));
+    const reservedOthers = this._reservedBytesForOthers(job.id);
+    const minFree = this.cache.minFreeDiskBytes || 0;
+    const result = this.cache.enforceCap({
+      protectedIds: this.getProtectedIds([job.id]),
+      incomingBytes: remaining + reservedOthers,
+    });
+
+    if (cap > 0 && result.usedBytes + reservedOthers + remaining > cap) {
+      const available = Math.max(0, cap - result.usedBytes - reservedOthers);
+      this._failJob(
+        job,
+        `File does not fit in the cache cap (${formatBytes(fileSize)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).`,
+      );
+      return false;
+    }
+
+    if (result.freeDiskBytes < minFree + reservedOthers + remaining) {
+      this._failJob(
+        job,
+        `Not enough free disk space to cache this file (${formatBytes(fileSize)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).`,
+      );
+      return false;
+    }
+
+    return true;
+  }
+
   _isOwnFileComplete(job) {
     const file = job.targetFile;
     if (!file) return false;
@@ -435,6 +527,14 @@ export class LeecherManager {
       : (remaining === 0 && total > 0 ? 0 : null);
 
     if (job.status === 'downloading') {
+      if (
+        total > 0 &&
+        ((this.maxJobBytes > 0 && total > this.maxJobBytes) ||
+          (this.cache.capBytes > 0 && total > this.cache.capBytes))
+      ) {
+        this._failJob(job, `File is too large to cache (${formatBytes(total)}); cache limit exceeded.`);
+        return;
+      }
       if (downloaded > (job.lastDownloadedBytes || 0)) {
         job.lastDownloadedBytes = downloaded;
         job.lastProgressAt = Date.now();
@@ -551,13 +651,17 @@ export class LeecherManager {
 
     try {
       if (input.magnet) {
-        const parsed = parseMagnet(input.magnet);
+        const parsed = parseMagnet(input.magnet, { allowlist: this.trackerAllowlist });
         infoHash = parsed.infoHash;
         magnet = parsed.magnet;
         parsedName = parsed.name;
       } else if (input.infoHash) {
         infoHash = normalizeInfoHash(input.infoHash);
-        magnet = buildMagnet({ infoHash, name: input.filename || input.title || '' });
+        magnet = buildMagnet({
+          infoHash,
+          name: input.filename || input.title || '',
+          allowlist: this.trackerAllowlist,
+        });
       } else {
         throw new Error('Either magnet or infoHash is required');
       }
@@ -653,6 +757,16 @@ export class LeecherManager {
       throw httpError(503, 'Server is shutting down');
     }
 
+    const activeJobs = [...this.jobs.values()]
+      .filter((candidate) => candidate.status === 'resolving' || candidate.status === 'downloading')
+      .length;
+    if (this.maxConcurrentJobs > 0 && activeJobs >= this.maxConcurrentJobs) {
+      throw httpError(
+        429,
+        `Too many concurrent downloads (max ${this.maxConcurrentJobs}). Wait for an active download to finish.`,
+      );
+    }
+
     // 3. Evict LRU cache space before starting a new download
     this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
 
@@ -745,7 +859,6 @@ export class LeecherManager {
       imdbId: job.imdbId,
       season: job.season,
       episode: job.episode,
-      sizeBytes: 0,
       status: 'resolving',
       error: null,
       createdAt: now,
@@ -809,15 +922,12 @@ export class LeecherManager {
       job.relativeFilePath = targetFile.path;
       job.filename = safeFilename(targetFile.name, job.filename);
       job.totalBytes = targetFile.length || 0;
+
+      if (!this._admitTargetFile(job, targetFile)) return;
+
       job.status = 'downloading';
       job.lastProgressAt = Date.now();
       job.lastDownloadedBytes = targetFile.downloaded || 0;
-
-      // Evict LRU cache now that exact file size is known
-      this.cache.enforceCap({
-        protectedIds: this.getProtectedIds([job.id]),
-        incomingBytes: targetFile.length || 0,
-      });
 
       this.cache.upsertEntry({
         id: job.id,
@@ -906,6 +1016,7 @@ export class LeecherManager {
       }
 
       const range = parsed.range;
+      if (req.method !== 'HEAD' && !this._ensureStreamCapacity(res)) return;
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Disposition', disposition);
@@ -925,15 +1036,24 @@ export class LeecherManager {
         return;
       }
 
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
       this._incrementStream(id);
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
+        if (typeof res.setTimeout === 'function') res.setTimeout(0);
         this._decrementStream(id);
       };
 
       const stream = fs.createReadStream(diskPath, range || undefined);
+      if (this.streamIdleTimeoutMs > 0 && typeof res.setTimeout === 'function') {
+        res.setTimeout(this.streamIdleTimeoutMs, () => {
+          if (!stream.destroyed) stream.destroy();
+          if (!res.writableEnded) res.destroy();
+          release();
+        });
+      }
       stream.on('error', (err) => {
         release();
         if (!res.headersSent) {
@@ -965,6 +1085,7 @@ export class LeecherManager {
       }
 
       const range = parsed.range;
+      if (req.method !== 'HEAD' && !this._ensureStreamCapacity(res)) return;
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Disposition', disposition);
@@ -984,17 +1105,26 @@ export class LeecherManager {
         return;
       }
 
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
       this._incrementStream(id);
       this._incrementTorrentStream(id);
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
+        if (typeof res.setTimeout === 'function') res.setTimeout(0);
         this._decrementStream(id);
         this._decrementTorrentStream(id);
       };
 
       const stream = file.createReadStream(range || undefined);
+      if (this.streamIdleTimeoutMs > 0 && typeof res.setTimeout === 'function') {
+        res.setTimeout(this.streamIdleTimeoutMs, () => {
+          if (typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
+          if (!res.writableEnded) res.destroy();
+          release();
+        });
+      }
       stream.on('error', () => {
         release();
         if (!res.headersSent) {
