@@ -186,6 +186,7 @@ export function createApp({
     minFreeDiskBytes: config.minFreeDiskBytes,
     envCapBytes: config.cacheCapExplicit ? config.targetCapBytes : undefined,
     forceCap: config.cacheCapForced,
+    autoEvict: Boolean(config.cacheAutoEvict),
     maintenanceIntervalMs,
   }).init();
 

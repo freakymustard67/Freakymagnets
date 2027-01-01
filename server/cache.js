@@ -26,6 +26,7 @@ export class DiskCacheManager {
     envCapBytes,
     envCapGb,
     forceCap = false,
+    autoEvict = true,
     onEvict = null,
     getProtectedIds = null,
     maintenanceIntervalMs = MAINTENANCE_INTERVAL_MS,
@@ -38,6 +39,7 @@ export class DiskCacheManager {
     this.envCapBytes = envCapBytes;
     this.envCapGb = envCapGb;
     this.forceCap = forceCap;
+    this.autoEvict = Boolean(autoEvict);
     this.onEvict = onEvict;
     this.getProtectedIds = getProtectedIds;
     this.maintenanceIntervalMs = maintenanceIntervalMs;
@@ -65,7 +67,7 @@ export class DiskCacheManager {
     this.usedBytes = measureAllocatedDirBytes(this.cacheDir, { ignoreMeta: true });
     this.saveSync();
 
-    if (this.maintenanceIntervalMs > 0 && !this.maintenanceTimer) {
+    if (this.autoEvict && this.maintenanceIntervalMs > 0 && !this.maintenanceTimer) {
       this.maintenanceTimer = setInterval(() => {
         try {
           const protectedIds = this.getProtectedIds ? this.getProtectedIds() : new Set();
@@ -472,7 +474,7 @@ export class DiskCacheManager {
       usedBytes + neededIncoming > this.capBytes ||
       freeDiskBytes < this.minFreeDiskBytes + neededIncoming;
 
-    if (!needsEviction()) {
+    if (!this.autoEvict || !needsEviction()) {
       return { evicted: [], usedBytes, freeDiskBytes };
     }
 

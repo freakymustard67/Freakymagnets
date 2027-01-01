@@ -314,6 +314,7 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     cacheCapForced: capInfo.force,
     cacheCapClamped: capInfo.clamped,
     cacheCapExplicit: capInfo.isExplicit,
+    cacheAutoEvict: env.CACHE_AUTO_EVICT === '1' || String(env.CACHE_AUTO_EVICT || '').toLowerCase() === 'true',
     diskSource: disk.source,
 
     torrentioBaseUrl: stripTrailingSlash(env.TORRENTIO_BASE_URL || 'https://torrentio.strem.fun'),

@@ -532,11 +532,13 @@ export class LeecherManager {
       incomingBytes: remaining + reservedOthers,
     });
 
+    const deleteHint = this.cache.autoEvict ? '' : ' Delete an existing download to free space.';
+
     if (cap > 0 && result.usedBytes + reservedOthers + remaining > cap) {
       const available = Math.max(0, cap - result.usedBytes - reservedOthers);
       this._failJob(
         job,
-        `File does not fit in the cache cap (${formatBytes(fileSize)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).`,
+        `File does not fit in the cache cap (${formatBytes(fileSize)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).${deleteHint}`,
       );
       return false;
     }
@@ -544,7 +546,7 @@ export class LeecherManager {
     if (result.freeDiskBytes < minFree + reservedOthers + remaining) {
       this._failJob(
         job,
-        `Not enough free disk space to cache this file (${formatBytes(fileSize)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).`,
+        `Not enough free disk space to cache this file (${formatBytes(fileSize)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).${deleteHint}`,
       );
       return false;
     }
@@ -829,8 +831,8 @@ export class LeecherManager {
       );
     }
 
-    // 3. Evict LRU cache space before starting a new download
-    this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
+    // 3. Evict LRU cache space (when autoEvict is enabled) or reject immediately if full
+    this._checkCacheSpaceOrThrow([id]);
 
     // 4. Acquire an isolated client before persisting any job state so a
     //    torrent-engine failure can never leave a zombie `resolving` job.
@@ -986,11 +988,13 @@ export class LeecherManager {
       incomingBytes: size + reservedOthers,
     });
 
+    const deleteHint = this.cache.autoEvict ? '' : ' Delete an existing download to free space.';
+
     if (cap > 0 && result.usedBytes + reservedOthers + size > cap) {
       const available = Math.max(0, cap - result.usedBytes - reservedOthers);
       this._failJob(
         job,
-        `File does not fit in the cache cap (${formatBytes(size)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).`,
+        `File does not fit in the cache cap (${formatBytes(size)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).${deleteHint}`,
       );
       return false;
     }
@@ -998,7 +1002,7 @@ export class LeecherManager {
     if (result.freeDiskBytes < minFree + reservedOthers + size) {
       this._failJob(
         job,
-        `Not enough free disk space to cache this file (${formatBytes(size)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).`,
+        `Not enough free disk space to cache this file (${formatBytes(size)} needed, ${formatBytes(result.freeDiskBytes)} free, ${formatBytes(minFree)} reserved).${deleteHint}`,
       );
       return false;
     }
@@ -1011,6 +1015,25 @@ export class LeecherManager {
    * into the cache directory and serves it from /dl; only the URL-derived job
    * ID and source URL are stored.
    */
+  _checkCacheSpaceOrThrow(extraProtected = []) {
+    const cacheCheck = this.cache.enforceCap({ protectedIds: this.getProtectedIds(extraProtected) });
+    if (this.cache.autoEvict) return;
+    const cap = this.cache.capBytes;
+    const minFree = this.cache.minFreeDiskBytes || 0;
+    if (cap > 0 && cacheCheck.usedBytes >= cap) {
+      throw httpError(
+        507,
+        `Cache is full (${formatBytes(cacheCheck.usedBytes)} used of ${formatBytes(cap)}). Delete an existing download to free space.`,
+      );
+    }
+    if (cacheCheck.freeDiskBytes < minFree) {
+      throw httpError(
+        507,
+        `Not enough free disk space (${formatBytes(cacheCheck.freeDiskBytes)} free, ${formatBytes(minFree)} reserved). Delete an existing download to free space.`,
+      );
+    }
+  }
+
   async startDirectJob(input = {}, baseUrl = '') {
     const rawUrl = String(input.url || '').trim();
     if (!rawUrl) {
@@ -1077,7 +1100,7 @@ export class LeecherManager {
       );
     }
 
-    this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
+    this._checkCacheSpaceOrThrow([id]);
     this.cache.removeEntry(id);
     const entryDir = this.cache.ensureEntryDir(id);
 
@@ -1430,7 +1453,7 @@ export class LeecherManager {
       );
     }
 
-    this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
+    this._checkCacheSpaceOrThrow([id]);
     this.cache.removeEntry(id);
     const entryDir = this.cache.ensureEntryDir(id);
 
