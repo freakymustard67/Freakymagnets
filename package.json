@@ -12,7 +12,8 @@
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js",
     "coverage": "node --test --experimental-test-coverage --test-coverage-lines=70 --test-coverage-branches=45 --test-coverage-functions=65 tests/*.test.js",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "verify:player": "node scripts/verify-player.mjs"
   },
   "dependencies": {
     "express": "^5.1.0",
@@ -21,6 +22,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "eslint": "^10.17.0",
-    "globals": "^17.15.1"
+    "globals": "^17.15.1",
+    "playwright": "^1.66.1"
   }
 }
