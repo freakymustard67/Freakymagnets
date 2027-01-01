@@ -63,6 +63,7 @@ describe('no auto-eviction by default', () => {
     const { server, baseUrl } = await startServer(app);
     try {
       assert.equal(cache.autoEvict, false);
+      assert.equal(cache.getStats().autoEvict, false);
       // Even after running enforceCap manually and waiting past maintenance ticks, entry MUST survive
       const res = cache.enforceCap({ incomingBytes: 10_000 });
       assert.equal(res.evicted.length, 0);

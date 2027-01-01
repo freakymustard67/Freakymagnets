@@ -448,6 +448,7 @@ export class DiskCacheManager {
       entryCount: this.entries.size,
       itemCount: this.entries.size,
       utilization: capBytes > 0 ? Math.min(1, Number((usedBytes / capBytes).toFixed(4))) : 0,
+      autoEvict: this.autoEvict,
     };
     if (includeEntries) {
       stats.entries = this.listEntries();
