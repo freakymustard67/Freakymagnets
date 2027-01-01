@@ -179,10 +179,12 @@ describe('downloadHlsStream', () => {
     const vSeg = makeTsBuffer(0x44);
     const aSeg = makeTsBuffer(0x55);
     const seenHeaders = new Map();
+    let variantFetches = 0;
 
     const fetchImpl = async (url, opts = {}) => {
       const target = String(url);
       seenHeaders.set(target, opts.headers || {});
+      if (target === 'https://cdn.test/range/1080p.js') variantFetches += 1;
       if (target === 'https://cdn.test/range/master.css') {
         return new Response([
           '#EXTM3U',
@@ -218,6 +220,7 @@ describe('downloadHlsStream', () => {
       assert.deepEqual(fs.readFileSync(partPath), Buffer.concat([vSeg, aSeg]));
       assert.equal(seenHeaders.get('https://cdn.test/range/v0.png').Referer, 'https://hdplay4u.test/');
       assert.equal(seenHeaders.get('https://cdn.test/range/a0.jpg').Origin, 'https://hdplay4u.test');
+      assert.equal(variantFetches, 1, 'bridge must serve preloaded variant playlist without refetching');
       assert.ok(progress.length >= 1);
       assert.ok(progress.at(-1).progress > 0.5);
     } finally {

@@ -8,7 +8,8 @@ import { DEFAULT_HDPLAY4U_USER_AGENT } from './hdplay4u.js';
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const DEFAULT_SEGMENT_RETRIES = 2;
-const DEFAULT_FETCH_TIMEOUT_MS = 25_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 45_000;
+const DEFAULT_MAX_PLAYLIST_FETCH_MS = 5 * 60_000;
 
 /**
  * Resolve an executable `ffmpeg` path from explicit config/env or `PATH`.
@@ -260,9 +261,10 @@ function sniffMime(buf) {
  * playlists and segments through `fetchImpl` with Referer/Origin headers,
  * proper MIME types, and anti-hotlink protection.
  */
-async function startLoopbackBridge({ headers, fetchImpl, signal }) {
+async function startLoopbackBridge({ headers, fetchImpl, signal, preloadedPlaylists = new Map() }) {
   const urlById = new Map();
   const idByUrl = new Map();
+  const playlistCache = new Map(preloadedPlaylists);
   let nextId = 1;
 
   let baseOrigin = '';
@@ -290,8 +292,29 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
       return;
     }
 
+    const cachedPlaylist = playlistCache.get(targetUrl);
+    if (cachedPlaylist) {
+      const rewritten = rewriteForLocalBridge(cachedPlaylist.text, cachedPlaylist.finalUrl, registerUrl);
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8' });
+      res.end(rewritten);
+      return;
+    }
+
     const reqController = new AbortController();
-    const timer = setTimeout(() => reqController.abort(), DEFAULT_FETCH_TIMEOUT_MS);
+    let timer = null;
+    const armIdle = (ms = DEFAULT_IDLE_TIMEOUT_MS) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => reqController.abort(), ms);
+    };
+    const clearIdle = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const hardTimer = setTimeout(() => reqController.abort(), DEFAULT_MAX_PLAYLIST_FETCH_MS);
+    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+    armIdle();
     const onParentAbort = () => reqController.abort();
     const onClose = () => {
       if (!res.writableEnded) reqController.abort();
@@ -316,10 +339,13 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
 
       if (!upRes.body || typeof upRes.body.getReader !== 'function') {
         const buf = Buffer.from(await upRes.arrayBuffer());
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         const head = buf.subarray(0, 24).toString('utf8').replace(/^\uFEFF/, '').trimStart();
         if (head.startsWith('#EXTM3U')) {
-          const rewritten = rewriteForLocalBridge(buf.toString('utf8'), finalUrl, registerUrl);
+          const text = buf.toString('utf8');
+          playlistCache.set(targetUrl, { text, finalUrl });
+          const rewritten = rewriteForLocalBridge(text, finalUrl, registerUrl);
           res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8' });
           res.end(rewritten);
           return;
@@ -335,11 +361,13 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
       const reader = upRes.body.getReader();
       const first = await reader.read();
       if (first.done) {
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         res.writeHead(upRes.status);
         res.end();
         return;
       }
+      armIdle();
       const firstBuf = Buffer.from(first.value);
       const head = firstBuf.subarray(0, 24).toString('utf8').replace(/^\uFEFF/, '').trimStart();
       if (head.startsWith('#EXTM3U')) {
@@ -348,11 +376,13 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
         while (total <= MAX_PLAYLIST_BYTES) {
           const nxt = await reader.read();
           if (nxt.done) break;
+          armIdle();
           const c = Buffer.from(nxt.value);
           total += c.length;
           if (total > MAX_PLAYLIST_BYTES) {
             await reader.cancel().catch(() => {});
-            clearTimeout(timer);
+            clearIdle();
+            clearTimeout(hardTimer);
             res.writeHead(502);
             res.end('playlist too large');
             return;
@@ -360,14 +390,18 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
           chunks.push(c);
         }
         reader.releaseLock();
-        clearTimeout(timer);
-        const rewritten = rewriteForLocalBridge(Buffer.concat(chunks, total).toString('utf8'), finalUrl, registerUrl);
+        clearIdle();
+        clearTimeout(hardTimer);
+        const text = Buffer.concat(chunks, total).toString('utf8');
+        playlistCache.set(targetUrl, { text, finalUrl });
+        const rewritten = rewriteForLocalBridge(text, finalUrl, registerUrl);
         res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8' });
         res.end(rewritten);
         return;
       }
 
-      clearTimeout(timer);
+      clearIdle();
+      clearTimeout(hardTimer);
       const respHeaders = { 'Content-Type': sniffMime(firstBuf) };
       const cl = upRes.headers?.get?.('content-length');
       const cr = upRes.headers?.get?.('content-range');
@@ -390,7 +424,8 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
       stream.on('error', () => res.destroy());
       stream.pipe(res);
     } catch (err) {
-      clearTimeout(timer);
+      clearIdle();
+      clearTimeout(hardTimer);
       if (!res.headersSent) {
         res.writeHead(502);
         res.end(err?.message || 'bridge error');
@@ -398,7 +433,8 @@ async function startLoopbackBridge({ headers, fetchImpl, signal }) {
         res.destroy();
       }
     } finally {
-      clearTimeout(timer);
+      clearIdle();
+      clearTimeout(hardTimer);
       signal?.removeEventListener?.('abort', onParentAbort);
       req.off('close', onClose);
     }
@@ -505,6 +541,8 @@ export async function downloadHlsStream({
   let audioTracks = [];
   let estimatedBytes = 0;
 
+  const preloadedPlaylists = new Map([[rootUrl, { text: rootText, finalUrl: rootUrl }]]);
+
   if (root.isMaster) {
     const best = selectBestVariant(root.variants);
     if (!best) throw new Error('HLS master playlist contains no playable variants');
@@ -512,7 +550,10 @@ export async function downloadHlsStream({
     audioTracks = selectAudioTracks(root.audioTracks, best.audioGroup);
     const fetched = await fetchPlaylistText(videoPlaylistUrl, { headers, signal, fetchImpl });
     videoPlaylistUrl = fetched.finalUrl;
-    videoParsed = parseM3u8(fetched.text, videoPlaylistUrl);
+    const videoPlaylistText = fetched.text;
+    videoParsed = parseM3u8(videoPlaylistText, videoPlaylistUrl);
+    preloadedPlaylists.set(best.url, { text: videoPlaylistText, finalUrl: videoPlaylistUrl });
+    preloadedPlaylists.set(videoPlaylistUrl, { text: videoPlaylistText, finalUrl: videoPlaylistUrl });
     if (best.bandwidth > 0 && videoParsed.totalDurationSec > 0) {
       estimatedBytes = Math.round((best.bandwidth / 8) * videoParsed.totalDurationSec);
     }
@@ -526,7 +567,7 @@ export async function downloadHlsStream({
   const resolvedFfmpeg = detectFfmpegPath(ffmpegPath);
 
   if (resolvedFfmpeg) {
-    const bridge = await startLoopbackBridge({ headers, fetchImpl, signal });
+    const bridge = await startLoopbackBridge({ headers, fetchImpl, signal, preloadedPlaylists });
     try {
       const localVideoUrl = bridge.registerUrl(videoPlaylistUrl);
       const audioInputs = audioTracks.map((track) => ({

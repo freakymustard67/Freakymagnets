@@ -5,7 +5,8 @@ import { DEFAULT_HDPLAY4U_USER_AGENT } from './hdplay4u.js';
 
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024; // 4 MiB
 const MAX_REDIRECTS = 5;
-const DEFAULT_UPSTREAM_TIMEOUT_MS = 20_000;
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 45_000;
+const MAX_PLAYLIST_FETCH_MS = 5 * 60_000;
 const DEFAULT_TOKEN_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 function hmacKeyFromSecret(secret) {
@@ -225,7 +226,20 @@ export function registerHlsProxyRoutes(app, {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timer = null;
+    const armIdle = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    };
+    const clearIdle = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const hardTimer = setTimeout(() => controller.abort(), MAX_PLAYLIST_FETCH_MS);
+    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+    armIdle();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();
     };
@@ -260,7 +274,8 @@ export function registerHlsProxyRoutes(app, {
       const upstreamType = upstreamRes.headers?.get?.('content-type') || '';
 
       if (req.method === 'HEAD') {
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         req.off('close', onClose);
         const contentLength = upstreamRes.headers?.get?.('content-length');
         const acceptRanges = upstreamRes.headers?.get?.('accept-ranges');
@@ -279,7 +294,8 @@ export function registerHlsProxyRoutes(app, {
 
       if (!upstreamRes.body || typeof upstreamRes.body.getReader !== 'function') {
         const buf = Buffer.from(await upstreamRes.arrayBuffer());
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         req.off('close', onClose);
         if (isLikelyPlaylist(buf)) {
           const rewritten = rewriteM3u8(buf.toString('utf8'), finalUrl, {
@@ -306,14 +322,15 @@ export function registerHlsProxyRoutes(app, {
       const reader = upstreamRes.body.getReader();
       const firstResult = await reader.read();
       if (firstResult.done) {
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         req.off('close', onClose);
         res.status(upstreamRes.status);
         res.setHeader('Content-Type', sniffContentType(Buffer.alloc(0), upstreamType));
         res.end();
         return;
       }
-
+      armIdle();
       const firstChunk = Buffer.from(firstResult.value);
 
       if (isLikelyPlaylist(firstChunk)) {
@@ -322,11 +339,13 @@ export function registerHlsProxyRoutes(app, {
         while (total <= MAX_PLAYLIST_BYTES) {
           const next = await reader.read();
           if (next.done) break;
+          armIdle();
           const chunk = Buffer.from(next.value);
           total += chunk.length;
           if (total > MAX_PLAYLIST_BYTES) {
             await reader.cancel().catch(() => {});
-            clearTimeout(timer);
+            clearIdle();
+            clearTimeout(hardTimer);
             req.off('close', onClose);
             res.status(502).json({ error: 'Upstream HLS playlist exceeded maximum size' });
             return;
@@ -334,7 +353,8 @@ export function registerHlsProxyRoutes(app, {
           chunks.push(chunk);
         }
         reader.releaseLock();
-        clearTimeout(timer);
+        clearIdle();
+        clearTimeout(hardTimer);
         req.off('close', onClose);
 
         const rewritten = rewriteM3u8(Buffer.concat(chunks, total).toString('utf8'), finalUrl, {
@@ -351,7 +371,8 @@ export function registerHlsProxyRoutes(app, {
       }
 
       // Binary media segment / subtitle: stream straight through
-      clearTimeout(timer);
+      clearIdle();
+      clearTimeout(hardTimer);
       res.status(upstreamRes.status);
       res.setHeader('Content-Type', sniffContentType(firstChunk, upstreamType));
       const contentLength = upstreamRes.headers?.get?.('content-length');
@@ -387,7 +408,8 @@ export function registerHlsProxyRoutes(app, {
       });
       nodeStream.pipe(res);
     } catch (err) {
-      clearTimeout(timer);
+      clearIdle();
+      clearTimeout(hardTimer);
       req.off('close', onClose);
       if (res.headersSent) {
         if (!res.writableEnded) res.destroy();
