@@ -702,7 +702,7 @@ export function createApp({
     const loginPath = path.join(publicDir, 'login.html');
     if (fs.existsSync(loginPath)) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      res.sendFile(loginPath);
+      res.sendFile(loginPath, { dotfiles: "allow" });
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
@@ -722,7 +722,7 @@ export function createApp({
     const indexPath = path.join(publicDir, 'index.html');
     if (fs.existsSync(indexPath)) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      res.sendFile(indexPath);
+      res.sendFile(indexPath, { dotfiles: "allow" });
       return;
     }
     res.status(404).json({ error: 'Not found' });
@@ -758,7 +758,7 @@ export function createApp({
     const indexPath = path.join(publicDir, 'index.html');
     if (fs.existsSync(indexPath)) {
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      res.sendFile(indexPath);
+      res.sendFile(indexPath, { dotfiles: "allow" });
       return;
     }
     res.status(404).json({ error: 'Not found' });
