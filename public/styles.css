@@ -121,6 +121,65 @@ a {
     radial-gradient(600px 500px at 50% 105%, rgba(245, 158, 11, 0.05), transparent 70%);
 }
 
+/* Auth bootstrap veil: keeps the app UI hidden until the session check resolves
+   so unauthenticated visits never flash the app before redirecting to /login. */
+html.auth-boot body > :not(.auth-boot-veil) {
+  visibility: hidden;
+}
+
+.auth-boot-veil {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(900px 420px at 12% -8%, rgba(249, 115, 22, 0.11), transparent 65%),
+    radial-gradient(800px 460px at 90% -10%, rgba(99, 102, 241, 0.09), transparent 62%),
+    radial-gradient(600px 500px at 50% 105%, rgba(245, 158, 11, 0.05), transparent 70%),
+    var(--bg);
+  opacity: 0;
+  pointer-events: none;
+  animation: authBootVeilIn 0.28s var(--ease) 0.16s forwards;
+}
+
+html:not(.auth-boot) .auth-boot-veil {
+  display: none;
+}
+
+.auth-boot-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.auth-boot-brand .brand-mark {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  animation: authBootPulse 1.6s ease-in-out infinite;
+}
+
+.auth-boot-brand .brand-name {
+  font-size: 21px;
+}
+
+@keyframes authBootVeilIn {
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes authBootPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 18px rgba(245, 158, 11, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 30px rgba(245, 158, 11, 0.32);
+  }
+}
+
 /* Custom subtle scrollbars */
 ::-webkit-scrollbar {
   width: 9px;
@@ -472,6 +531,32 @@ a {
   color: var(--text);
   background: rgba(255, 255, 255, 0.08);
   border-color: var(--border-strong);
+}
+
+.signout-btn {
+  gap: 7px;
+}
+
+.signout-btn .signout-icon {
+  transition: transform 0.18s var(--ease);
+}
+
+.signout-btn:hover:not(:disabled) .signout-icon {
+  transform: translateX(1px);
+}
+
+.signout-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.signout-btn:focus-visible,
+.topbar-actions .btn:focus-visible,
+.cache-pill:focus-visible,
+.brand:focus-visible,
+.mode-tab:focus-visible,
+.mobile-nav-btn:focus-visible {
+  outline: 2px solid var(--amber-bright);
+  outline-offset: 2px;
 }
 
 .btn-danger {
@@ -2516,6 +2601,11 @@ a {
   .topbar-actions {
     order: 2;
     margin-left: auto;
+    gap: 8px;
+  }
+
+  .topbar-actions .btn-compact {
+    padding: 0 11px;
   }
 
   .search-wrap {
