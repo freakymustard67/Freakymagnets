@@ -111,11 +111,32 @@ export function isValidJobId(id) {
   return typeof id === 'string' && JOB_ID_RE.test(id);
 }
 
+function toWellFormedString(value) {
+  const text = String(value ?? '');
+  if (typeof text.toWellFormed === 'function') {
+    return text.toWellFormed();
+  }
+  return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
+
+/**
+ * encodeURIComponent that never throws on lone surrogates.
+ */
+export function safeEncodeURIComponent(value) {
+  const wellFormed = toWellFormedString(value);
+  try {
+    return encodeURIComponent(wellFormed);
+  } catch {
+    return encodeURIComponent(wellFormed.replace(/[\uD800-\uDFFF]/g, '_'));
+  }
+}
+
 /**
  * Strip path separators, traversal sequences, and control chars from a filename.
+ * Truncation is code-point safe so surrogate pairs are never split.
  */
 export function safeFilename(name, fallback = 'video.mkv') {
-  const raw = String(name || '');
+  const raw = toWellFormedString(name || '');
   // Remove path components first using both POSIX and Windows separators
   const base = raw.split(/[\\/]/).pop() || '';
   // Remove ASCII control characters, reserved filename chars, and quotes
@@ -126,15 +147,25 @@ export function safeFilename(name, fallback = 'video.mkv') {
 
   // Strip leading dots/spaces to avoid hidden files or ".."
   cleaned = cleaned.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+  cleaned = toWellFormedString(cleaned);
 
   if (!cleaned || cleaned === '.' || cleaned === '..') {
-    return fallback;
+    return toWellFormedString(fallback || 'video.mkv');
   }
 
   if (cleaned.length > 180) {
     const ext = path.extname(cleaned);
     const safeExt = ext.length <= 12 ? ext : '';
-    const stem = cleaned.slice(0, 180 - safeExt.length).replace(/[.\s]+$/, '');
+    const stemSource = safeExt ? cleaned.slice(0, cleaned.length - safeExt.length) : cleaned;
+    const maxStemLength = Math.max(1, 180 - safeExt.length);
+    const stemChars = [];
+    let stemLength = 0;
+    for (const ch of stemSource) {
+      if (stemLength + ch.length > maxStemLength) break;
+      stemChars.push(ch);
+      stemLength += ch.length;
+    }
+    const stem = stemChars.join('').replace(/[.\s]+$/, '');
     return `${stem || 'file'}${safeExt}`;
   }
 
@@ -160,7 +191,7 @@ export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
 
   const displayName = String(name || '').trim();
   if (displayName) {
-    parts.push(`dn=${encodeURIComponent(displayName)}`);
+    parts.push(`dn=${safeEncodeURIComponent(displayName)}`);
   }
 
   const seenTrackers = new Set();
@@ -169,7 +200,7 @@ export function buildMagnet({ infoHash, name = '', trackers = [] } = {}) {
     if (!trimmed || seenTrackers.has(trimmed)) continue;
     if (!/^(udp|http|https|wss|ws):\/\//i.test(trimmed)) continue;
     seenTrackers.add(trimmed);
-    parts.push(`tr=${encodeURIComponent(trimmed)}`);
+    parts.push(`tr=${safeEncodeURIComponent(trimmed)}`);
   }
 
   return `magnet:?${parts.join('&')}`;

@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { detectDiskStats, computeCacheCap, measureAllocatedDirBytes } from './config.js';
-import { isValidJobId } from './torrent-parser.js';
+import { isValidInfoHash, isValidJobId, normalizeInfoHash } from './torrent-parser.js';
 
 const META_FILENAME = 'cache-meta.json';
 const MAINTENANCE_INTERVAL_MS = 30_000;
+const SAVE_RETRY_INITIAL_MS = 1_000;
+const SAVE_RETRY_MAX_MS = 60_000;
 
 /**
  * Check that `candidatePath` resides strictly inside `rootDir`.
@@ -13,39 +15,6 @@ const MAINTENANCE_INTERVAL_MS = 30_000;
 export function isPathInside(rootDir, candidatePath) {
   const rel = path.relative(path.resolve(rootDir), path.resolve(candidatePath));
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
-}
-
-/**
- * Recursively calculate actual file bytes inside `dirPath`.
- * Ignores symlinks, cache-meta.json, and *.tmp metadata temp files.
- */
-function calculateDirBytes(dirPath, { ignoreMeta = false } = {}) {
-  let total = 0;
-  let entries;
-  try {
-    entries = fs.readdirSync(dirPath, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-
-  for (const dirent of entries) {
-    if (dirent.isSymbolicLink()) continue;
-    const name = dirent.name;
-    if (ignoreMeta && (name === META_FILENAME || name.endsWith('.tmp'))) {
-      continue;
-    }
-    const fullPath = path.join(dirPath, name);
-    if (dirent.isDirectory()) {
-      total += calculateDirBytes(fullPath, { ignoreMeta: false });
-    } else if (dirent.isFile()) {
-      try {
-        total += fs.statSync(fullPath).size;
-      } catch {
-        // file may have been removed concurrently
-      }
-    }
-  }
-  return total;
 }
 
 export class DiskCacheManager {
@@ -75,14 +44,21 @@ export class DiskCacheManager {
 
     this.entries = new Map();
     this.saveTimer = null;
+    this.saveRetryTimer = null;
+    this.saveRetryDelayMs = 0;
     this.maintenanceTimer = null;
     this.initialized = false;
+    this.stopped = false;
   }
 
   init() {
     fs.mkdirSync(this.cacheDir, { recursive: true });
-    this._loadMeta();
-    this._cleanupOrphans();
+    const metaState = this._loadMeta();
+    if (metaState.corrupted) {
+      this._recoverEntriesFromDisk();
+    } else {
+      this._cleanupOrphans();
+    }
     this._reconcileDiskSizes();
     this.saveSync();
 
@@ -105,9 +81,14 @@ export class DiskCacheManager {
   }
 
   stop() {
+    this.stopped = true;
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
+    }
+    if (this.saveRetryTimer) {
+      clearTimeout(this.saveRetryTimer);
+      this.saveRetryTimer = null;
     }
     if (this.saveTimer) {
       clearTimeout(this.saveTimer);
@@ -116,40 +97,122 @@ export class DiskCacheManager {
     }
   }
 
+  _quarantineMetaFile() {
+    const stamp = Date.now();
+    let target = `${this.metaPath}.corrupt-${stamp}`;
+    let suffix = 1;
+    while (fs.existsSync(target)) {
+      target = `${this.metaPath}.corrupt-${stamp}-${suffix}`;
+      suffix += 1;
+    }
+    try {
+      fs.renameSync(this.metaPath, target);
+      console.warn(`[cache] quarantined corrupt metadata index to ${path.basename(target)}`);
+    } catch (err) {
+      console.warn('[cache] failed to quarantine corrupt metadata index:', err.message);
+    }
+  }
+
+  _recoverEntriesFromDisk() {
+    let dirEntries;
+    try {
+      dirEntries = fs.readdirSync(this.cacheDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const now = Date.now();
+    for (const dirent of dirEntries) {
+      if (!dirent.isDirectory()) continue;
+      const id = dirent.name;
+      if (!isValidJobId(id) || this.entries.has(id)) continue;
+      const suffix = id.slice(41);
+      const fileIdx = suffix === 'auto' ? null : Number(suffix);
+      this.entries.set(id, {
+        id,
+        infoHash: id.slice(0, 40),
+        fileIdx: Number.isInteger(fileIdx) && fileIdx >= 0 ? fileIdx : null,
+        dirName: id,
+        relativeFilePath: null,
+        filename: '',
+        title: '',
+        poster: '',
+        type: '',
+        imdbId: '',
+        season: null,
+        episode: null,
+        sizeBytes: 0,
+        status: 'partial',
+        createdAt: now,
+        lastAccessedAt: now,
+      });
+    }
+    if (this.entries.size > 0) {
+      console.warn(`[cache] recovered ${this.entries.size} cache director${this.entries.size === 1 ? 'y' : 'ies'} from disk after metadata corruption`);
+    }
+  }
+
   _loadMeta() {
     this.entries.clear();
-    if (!fs.existsSync(this.metaPath)) return;
+    if (!fs.existsSync(this.metaPath)) return { corrupted: false };
 
+    let parsed;
     try {
       const raw = fs.readFileSync(this.metaPath, 'utf8');
-      const parsed = JSON.parse(raw);
-      const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
-      for (const item of list) {
-        if (!item || !isValidJobId(item.id)) continue;
-        const dirName = item.dirName && item.dirName === item.id ? item.dirName : item.id;
-        this.entries.set(item.id, {
-          id: item.id,
-          infoHash: item.infoHash,
-          fileIdx: item.fileIdx ?? null,
-          dirName,
-          relativeFilePath: typeof item.relativeFilePath === 'string' ? item.relativeFilePath : null,
-          filename: item.filename || '',
-          title: item.title || '',
-          poster: item.poster || '',
-          type: item.type || '',
-          imdbId: item.imdbId || '',
-          season: item.season ?? null,
-          episode: item.episode ?? null,
-          sizeBytes: Number.isFinite(item.sizeBytes) ? Math.max(0, Math.floor(item.sizeBytes)) : 0,
-          status: item.status || 'partial',
-          createdAt: item.createdAt || Date.now(),
-          lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
-        });
-      }
+      parsed = JSON.parse(raw);
     } catch (err) {
-      console.warn('[cache] failed to load metadata index, starting fresh:', err.message);
-      this.entries.clear();
+      console.warn('[cache] failed to parse metadata index; quarantining file and preserving cache directories:', err.message);
+      this._quarantineMetaFile();
+      return { corrupted: true };
     }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.entries)) {
+      console.warn('[cache] metadata index has invalid structure; quarantining file and preserving cache directories');
+      this._quarantineMetaFile();
+      return { corrupted: true };
+    }
+
+    for (const item of parsed.entries) {
+      if (!item || !isValidJobId(item.id)) continue;
+
+      let infoHash = '';
+      if (item.infoHash !== undefined && item.infoHash !== null && item.infoHash !== '') {
+        try {
+          infoHash = normalizeInfoHash(item.infoHash);
+        } catch {
+          infoHash = '';
+        }
+      }
+      if (!infoHash) {
+        const derived = item.id.slice(0, 40);
+        if (!isValidInfoHash(derived)) {
+          console.warn(`[cache] skipping entry ${item.id}: missing or invalid infoHash`);
+          continue;
+        }
+        infoHash = derived;
+        console.warn(`[cache] entry ${item.id} has ${item.infoHash ? 'invalid' : 'missing'} infoHash; deriving from id`);
+      }
+
+      const dirName = item.dirName && item.dirName === item.id ? item.dirName : item.id;
+      this.entries.set(item.id, {
+        id: item.id,
+        infoHash,
+        fileIdx: item.fileIdx ?? null,
+        dirName,
+        relativeFilePath: typeof item.relativeFilePath === 'string' ? item.relativeFilePath : null,
+        filename: item.filename || '',
+        title: item.title || '',
+        poster: item.poster || '',
+        type: item.type || '',
+        imdbId: item.imdbId || '',
+        season: item.season ?? null,
+        episode: item.episode ?? null,
+        sizeBytes: Number.isFinite(item.sizeBytes) ? Math.max(0, Math.floor(item.sizeBytes)) : 0,
+        status: item.status || 'partial',
+        createdAt: item.createdAt || Date.now(),
+        lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
+      });
+    }
+    return { corrupted: false };
   }
 
   /**
@@ -214,18 +277,7 @@ export class DiskCacheManager {
     for (const entry of this.entries.values()) {
       const entryDir = this.resolveEntryDir(entry.id);
       if (!entryDir) continue;
-      if (entry.status === 'ready') {
-        const filePath = this.resolveEntryFile(entry);
-        if (filePath && fs.existsSync(filePath)) {
-          try {
-            entry.sizeBytes = fs.statSync(filePath).size;
-            continue;
-          } catch {
-            // fall back to dir size
-          }
-        }
-      }
-      entry.sizeBytes = calculateDirBytes(entryDir, { ignoreMeta: false });
+      entry.sizeBytes = measureAllocatedDirBytes(entryDir, { ignoreMeta: false });
     }
   }
 
@@ -395,9 +447,11 @@ export class DiskCacheManager {
     for (const candidate of candidates) {
       if (!needsEviction()) break;
       const freedBytes = this.removeEntry(candidate.id, { notify: true });
-      usedBytes = Math.max(0, usedBytes - freedBytes);
-      freeDiskBytes += freedBytes;
-      evicted.push({ id: candidate.id, freedBytes, status: candidate.status });
+      usedBytes = this.getUsedBytes();
+      freeDiskBytes = detectDiskStats(this.cacheDir).freeDiskBytes;
+      if (!this.entries.has(candidate.id)) {
+        evicted.push({ id: candidate.id, freedBytes, status: candidate.status });
+      }
     }
 
     if (evicted.length > 0) {
@@ -417,11 +471,22 @@ export class DiskCacheManager {
     let freedBytes = 0;
 
     if (entryDir && fs.existsSync(entryDir)) {
-      freedBytes = calculateDirBytes(entryDir, { ignoreMeta: false });
+      const beforeBytes = measureAllocatedDirBytes(entryDir, { ignoreMeta: false });
       try {
         fs.rmSync(entryDir, { recursive: true, force: true });
       } catch (err) {
         console.warn(`[cache] failed removing ${entryDir}:`, err.message);
+      }
+      const stillExists = fs.existsSync(entryDir);
+      const remainingBytes = stillExists ? measureAllocatedDirBytes(entryDir, { ignoreMeta: false }) : 0;
+      freedBytes = Math.max(0, beforeBytes - remainingBytes);
+      if (stillExists) {
+        const entry = this.entries.get(id);
+        if (entry && entry.sizeBytes !== remainingBytes) {
+          entry.sizeBytes = remainingBytes;
+          this.scheduleSave();
+        }
+        return freedBytes;
       }
     }
 
@@ -447,7 +512,7 @@ export class DiskCacheManager {
     for (const id of [...this.entries.keys()]) {
       if (protectedSet.has(id)) continue;
       freedBytes += this.removeEntry(id, { notify: true });
-      removed.push(id);
+      if (!this.entries.has(id)) removed.push(id);
     }
 
     this.saveSync();
@@ -465,22 +530,68 @@ export class DiskCacheManager {
     }
   }
 
-  saveSync() {
-    fs.mkdirSync(this.cacheDir, { recursive: true });
-    const tmpName = `${META_FILENAME}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    const tmpPath = path.join(this.cacheDir, tmpName);
-    const payload = JSON.stringify(
-      {
-        version: 1,
-        updatedAt: Date.now(),
-        entries: [...this.entries.values()],
-      },
-      null,
-      2,
-    );
+  _scheduleSaveRetry() {
+    if (this.stopped || this.saveRetryTimer) return;
+    const delay = this.saveRetryDelayMs > 0
+      ? Math.min(this.saveRetryDelayMs * 2, SAVE_RETRY_MAX_MS)
+      : SAVE_RETRY_INITIAL_MS;
+    this.saveRetryDelayMs = delay;
+    this.saveRetryTimer = setTimeout(() => {
+      this.saveRetryTimer = null;
+      this.saveSync();
+    }, delay);
+    if (typeof this.saveRetryTimer.unref === 'function') {
+      this.saveRetryTimer.unref();
+    }
+  }
 
-    fs.writeFileSync(tmpPath, payload, 'utf8');
-    fs.renameSync(tmpPath, this.metaPath);
+  saveSync() {
+    let tmpPath = null;
+    try {
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      const tmpName = `${META_FILENAME}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      tmpPath = path.join(this.cacheDir, tmpName);
+      const payload = JSON.stringify(
+        {
+          version: 1,
+          updatedAt: Date.now(),
+          entries: [...this.entries.values()],
+        },
+        null,
+        2,
+      );
+
+      const fd = fs.openSync(tmpPath, 'w');
+      try {
+        fs.writeFileSync(fd, payload, 'utf8');
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // fsync is best-effort (some filesystems do not support it)
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmpPath, this.metaPath);
+      tmpPath = null;
+      this.saveRetryDelayMs = 0;
+      if (this.saveRetryTimer) {
+        clearTimeout(this.saveRetryTimer);
+        this.saveRetryTimer = null;
+      }
+      return true;
+    } catch (err) {
+      console.warn('[cache] failed to persist metadata index:', err?.message || err);
+      if (tmpPath) {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+      this._scheduleSaveRetry();
+      return false;
+    }
   }
 }
 

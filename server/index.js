@@ -241,24 +241,55 @@ export function createApp({
     res.setHeader('X-Accel-Buffering', 'no');
     if (typeof res.flushHeaders === 'function') res.flushHeaders();
 
+    let stateTimer = null;
+    let heartbeatTimer = null;
+    const stopTimers = () => {
+      if (stateTimer) {
+        clearInterval(stateTimer);
+        stateTimer = null;
+      }
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+
     const sendSnapshot = () => {
-      const payload = JSON.stringify({
-        jobs: leecher.listJobs(baseUrl),
-        cache: cache.getStats({ includeEntries: true }),
-      });
-      res.write(`event: state\ndata: ${payload}\n\n`);
+      if (res.writableEnded || res.destroyed) {
+        stopTimers();
+        return;
+      }
+      try {
+        const payload = JSON.stringify({
+          jobs: leecher.listJobs(baseUrl),
+          cache: cache.getStats({ includeEntries: true }),
+        });
+        res.write(`event: state\ndata: ${payload}\n\n`);
+      } catch (err) {
+        console.error('[server] SSE snapshot error:', err?.message || err);
+        stopTimers();
+        if (!res.writableEnded) res.end();
+      }
     };
 
     sendSnapshot();
-    const stateTimer = setInterval(sendSnapshot, SSE_INTERVAL_MS);
-    const heartbeatTimer = setInterval(() => {
-      res.write(': heartbeat\n\n');
-    }, SSE_HEARTBEAT_MS);
+    if (!res.writableEnded && !res.destroyed) {
+      stateTimer = setInterval(sendSnapshot, SSE_INTERVAL_MS);
+      heartbeatTimer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          stopTimers();
+          return;
+        }
+        try {
+          res.write(': heartbeat\n\n');
+        } catch (err) {
+          console.error('[server] SSE heartbeat error:', err?.message || err);
+          stopTimers();
+        }
+      }, SSE_HEARTBEAT_MS);
+    }
 
-    req.on('close', () => {
-      clearInterval(stateTimer);
-      clearInterval(heartbeatTimer);
-    });
+    req.on('close', stopTimers);
   });
 
   // Cache endpoints
@@ -330,6 +361,11 @@ export function createApp({
 
   // Global error handler (never leak stack traces)
   app.use((err, _req, res, _next) => {
+    if (res.headersSent) {
+      console.error('[server] error after headers sent:', err?.message || err);
+      if (!res.writableEnded) res.end();
+      return;
+    }
     if (err instanceof UpstreamValidationError) {
       res.status(err.statusCode || 400).json({ error: err.message });
       return;
@@ -348,9 +384,16 @@ export function createApp({
     if (statusCode >= 500) {
       console.error('[server] error:', err?.message || err);
     }
-    res.status(statusCode).json({
+    const body = {
       error: statusCode >= 500 ? 'Internal server error' : (err?.message || 'Request failed'),
-    });
+    };
+    if (typeof err?.publicMessage === 'string' && err.publicMessage) {
+      body.error = err.publicMessage;
+    }
+    if (err?.detail && typeof err.detail === 'object') {
+      body.detail = err.detail;
+    }
+    res.status(statusCode).json(body);
   });
 
   return { app, cache, upstream, leecher, config };

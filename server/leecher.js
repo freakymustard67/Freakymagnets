@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildMagnet,
+  isValidInfoHash,
   isValidJobId,
   isVideoFilename,
   jobIdFor,
   mimeTypeForFilename,
   normalizeInfoHash,
   parseMagnet,
+  safeEncodeURIComponent,
   safeFilename,
 } from './torrent-parser.js';
 import { isPathInside } from './cache.js';
@@ -41,7 +43,7 @@ function parseByteRange(rangeHeader, totalSize) {
 function buildContentDisposition(filename, download) {
   const safe = safeFilename(filename, 'video.mkv');
   const asciiFallback = safe.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
-  const encoded = encodeURIComponent(safe);
+  const encoded = safeEncodeURIComponent(safe);
   const mode = download ? 'attachment' : 'inline';
   return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
@@ -85,6 +87,17 @@ export class LeecherManager {
     for (const entry of this.cache.listEntries()) {
       const filePath = this.cache.resolveEntryFile(entry);
       if (entry.status === 'ready' && filePath && fs.existsSync(filePath)) {
+        if (!isValidInfoHash(entry.infoHash)) {
+          console.warn(`[leecher] skipping cached entry ${entry.id}: invalid or missing infoHash`);
+          continue;
+        }
+        let magnet;
+        try {
+          magnet = buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename });
+        } catch (err) {
+          console.warn(`[leecher] skipping cached entry ${entry.id}: ${err.message}`);
+          continue;
+        }
         let size = entry.sizeBytes;
         try {
           size = fs.statSync(filePath).size;
@@ -95,7 +108,7 @@ export class LeecherManager {
           id: entry.id,
           infoHash: entry.infoHash,
           fileIdx: entry.fileIdx ?? null,
-          magnet: buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename }),
+          magnet,
           title: entry.title || entry.filename || entry.id,
           filename: entry.filename || path.basename(filePath),
           relativeFilePath: entry.relativeFilePath,
@@ -212,7 +225,7 @@ export class LeecherManager {
 
   _serializeJob(job, baseUrl = '') {
     const safeName = safeFilename(job.filename || job.title || `${job.infoHash.slice(0, 8)}.mkv`);
-    const encodedName = encodeURIComponent(safeName);
+    const encodedName = safeEncodeURIComponent(safeName);
     const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
     const directUrl = `${prefix}/dl/${job.id}/${encodedName}`;
     const downloadUrl = `${directUrl}?download=1`;

@@ -46,6 +46,12 @@ export class UpstreamValidationError extends Error {
   }
 }
 
+function mapUpstreamHttpStatus(status) {
+  if (status === 404) return 404;
+  if (status === 429) return 503;
+  return 502;
+}
+
 export class UpstreamClient {
   constructor({
     cinemetaBaseUrl,
@@ -90,10 +96,29 @@ export class UpstreamClient {
       });
       if (!res.ok) {
         const err = new Error(`Upstream HTTP ${res.status} for ${url}`);
+        err.name = 'UpstreamHttpError';
         err.status = res.status;
+        err.upstreamStatus = res.status;
+        err.statusCode = mapUpstreamHttpStatus(res.status);
+        err.publicMessage = `Upstream returned HTTP ${res.status}`;
         throw err;
       }
       return await res.json();
+    } catch (err) {
+      if (err?.statusCode) throw err;
+      if (controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+        const timeoutErr = new Error(`Upstream request timed out after ${timeoutMs}ms for ${url}`);
+        timeoutErr.name = 'UpstreamTimeoutError';
+        timeoutErr.statusCode = 504;
+        timeoutErr.publicMessage = 'Upstream request timed out';
+        throw timeoutErr;
+      }
+      const networkErr = new Error(`Upstream request failed for ${url}: ${err?.message || err}`);
+      networkErr.name = 'UpstreamNetworkError';
+      networkErr.statusCode = 502;
+      networkErr.publicMessage = 'Upstream request failed';
+      networkErr.cause = err;
+      throw networkErr;
     } finally {
       clearTimeout(timer);
     }
@@ -281,7 +306,10 @@ export class UpstreamClient {
 
         if (torrentioError) {
           source = 'comet';
-          warning = `Torrentio unavailable (${torrentioError.status ? `HTTP ${torrentioError.status}` : torrentioError.message}); showing Comet results.`;
+          const reason = torrentioError.status
+            ? `HTTP ${torrentioError.status}`
+            : (torrentioError.publicMessage || torrentioError.message);
+          warning = `Torrentio unavailable (${reason}); showing Comet results.`;
           streams = parsedFallback;
         } else if (parsedFallback.length > 0) {
           source = 'comet';
@@ -291,7 +319,25 @@ export class UpstreamClient {
       } catch (cometErr) {
         if (torrentioError) {
           const combined = new Error(`Both Torrentio and Comet failed: ${torrentioError.message}; ${cometErr.message}`);
+          combined.name = 'UpstreamProviderError';
           combined.statusCode = 502;
+          combined.publicMessage = 'Both Torrentio and Comet failed';
+          combined.detail = {
+            providers: [
+              {
+                provider: 'torrentio',
+                status: Number.isInteger(torrentioError.upstreamStatus) ? torrentioError.upstreamStatus : null,
+                statusCode: Number.isInteger(torrentioError.statusCode) ? torrentioError.statusCode : 502,
+                message: torrentioError.publicMessage || torrentioError.message,
+              },
+              {
+                provider: 'comet',
+                status: Number.isInteger(cometErr.upstreamStatus) ? cometErr.upstreamStatus : null,
+                statusCode: Number.isInteger(cometErr.statusCode) ? cometErr.statusCode : 502,
+                message: cometErr.publicMessage || cometErr.message,
+              },
+            ],
+          };
           throw combined;
         }
         // Torrentio succeeded with empty list; ignore Comet failure
