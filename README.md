@@ -31,7 +31,10 @@ All settings are loaded from environment variables (and `.env` if present via No
 | `HOST` | `127.0.0.1` | HTTP bind host; non-loopback binds require `ACCESS_TOKEN` (auto-generated and printed when unset) |
 | `PUBLIC_BASE_URL` | _(derived)_ | Optional override for generated `directUrl` / `downloadUrl` (validated `http(s)` URL) |
 | `ALLOWED_HOSTS` | _(empty)_ | Optional comma-separated allowed host[:port] values for generated links |
-| `ACCESS_TOKEN` | _(empty)_ | Bearer auth for `/api/*` (except `/api/health`) and `/dl/*`; `?token=` is accepted only on `GET`/`HEAD` `/dl/*`, `/api/events` (SSE), and `/stremio/*`; `/stremio/<ACCESS_TOKEN>/...` token-scoped paths are also accepted |
+| `ACCESS_TOKEN` | _(empty)_ | Login password and API bearer secret. When set, the main page redirects to `/login` and `/api/*` is guarded (except `/api/health` and `/api/auth/*`); `/dl/*`, `/hls/*` and `/stremio/*` stay public or keep their own token model. When unset on loopback, auth is disabled and everything is open |
+| `SESSION_TTL_HOURS` | `168` | Session token lifetime in hours; also the `Max-Age` for remember-me cookies (default login uses a browser session cookie) |
+| `SESSION_SECRET` | _(derived)_ | Optional explicit HMAC-SHA256 secret for session tokens; when blank it is derived via HMAC from `ACCESS_TOKEN` |
+| `RATE_LIMIT_LOGIN_PER_MIN` | `5` | Per-IP login attempt budget per minute (token bucket); excess attempts return `429` with `Retry-After` |
 | `CACHE_DIR` | `./data/cache` | Absolute or relative cache directory |
 | `CACHE_CAP_GB` / `CACHE_CAP_BYTES` | _(auto)_ | Explicit cache cap; clamped to `<= max(2 GiB, free - 4 GiB)` unless `CACHE_CAP_FORCE=1` |
 | `CACHE_CAP_FORCE` | `0` | Bypass free-disk clamp on explicit cap |
@@ -58,10 +61,27 @@ All settings are loaded from environment variables (and `.env` if present via No
 
 Auto cache cap formula: `min(50 GiB, max(2 GiB, freeDiskBytes + existingCacheBytes - 12 GiB))`.
 
-Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (including `POST`/`DELETE` and SSE). Media players that cannot set headers may use `?token=<ACCESS_TOKEN>` on `GET`/`HEAD` `/dl/*`; SSE clients may use either header or `?token=`. Stremio clients may use `/stremio/<ACCESS_TOKEN>/...` token-scoped paths (or `?token=` / Bearer on `GET`/`HEAD`). Mutating routes ignore query-string tokens. `POST /api/cache/purge` rejects cross-origin `Origin`/`Referer` values. Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and HSTS over HTTPS.
+## Authentication
+
+When `ACCESS_TOKEN` is set, the app uses a login page + signed session cookie:
+
+- `GET /` (and SPA HTML fallback routes) redirect unauthenticated visitors with `302` to `/login?next=<encoded path+query>`. `next` is validated as a same-origin relative path (no `//host`, no scheme, no backslashes).
+- `GET /login` serves `public/login.html` (built-in placeholder if missing) and redirects to `/` when already authenticated. Static assets in `public/` (`login.css`, `login.js`, `app.js`, …) load without auth.
+- `POST /api/auth/login` with `{ token, remember? }` compares `token` to `ACCESS_TOKEN` timing-safely and sets the `fm_session` cookie: signed HMAC-SHA256 token (expiry + nonce, verified timing-safely), `HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` over HTTPS, `Max-Age` = `SESSION_TTL_HOURS` only when `remember` is true (otherwise a browser session cookie). Wrong tokens return `401`; attempts are rate-limited per IP (`429` + `Retry-After`).
+- `POST /api/auth/logout` clears the cookie (public). `GET /api/auth/session` returns `{ authenticated, authRequired }` (public).
+- Guarded: the main page HTML and all `/api/*` routes except `/api/health` and `/api/auth/*`. API clients may authenticate with the `fm_session` cookie or `Authorization: Bearer <ACCESS_TOKEN>`; SSE clients may also use `?token=` on `GET /api/events`.
+- Public with no cookie or token: `/dl/*` (direct downloads and streaming links, including Range/HEAD), the signed `/hls/*` proxy, `/stremio/*` (keeps its own `/stremio/<ACCESS_TOKEN>/...` token-scoped model), `/api/health`, `/login` and its static assets, `/api/auth/*`.
+- CSRF: cookie-authenticated mutating `/api/*` requests must be same-origin (`Origin`/`Referer` host matches the request host or configured `PUBLIC_BASE_URL`); cross-origin or `null` origins get `403`. Bearer clients without `Origin` pass. `POST /api/cache/purge` always rejects cross-origin `Origin`/`Referer` values.
+- Open mode: when `ACCESS_TOKEN` is unset (loopback dev), no login is required and every route is open as before (`/api/auth/session` reports `{ authenticated: true, authRequired: false }`).
+
+Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and HSTS over HTTPS.
 
 ## API Endpoints
 
+- `GET /login` — public login page (redirects to `/` when already authenticated)
+- `GET /api/auth/session` → `{ authenticated, authRequired }` (public)
+- `POST /api/auth/login` (`{ token, remember? }`) → `{ ok: true }` + `Set-Cookie: fm_session=...` (public, rate-limited; `401` on wrong token)
+- `POST /api/auth/logout` → `{ ok: true }` + expired `fm_session` cookie (public)
 - `GET /api/health` → `{ ok, authRequired, uptimeSeconds, jobsCount }` (public, cheap)
 - `GET /api/catalog/:type/:catalogId?search=&genre=&skip=`
 - `GET /api/meta/:type/:id`
@@ -79,7 +99,7 @@ Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (includ
 - `GET /api/cache`
 - `DELETE /api/cache/:id`
 - `POST /api/cache/purge`
-- `GET` / `HEAD` `/dl/:id` and `/dl/:id/:filename` (`?download=1` for attachment)
+- `GET` / `HEAD` `/dl/:id` and `/dl/:id/:filename` (`?download=1` for attachment) — public, no token/cookie required
 
 ## Architecture
 
@@ -92,4 +112,5 @@ Auth contract: send `Authorization: Bearer <ACCESS_TOKEN>` for API calls (includ
 - [`server/stremio.js`](server/stremio.js) — Stremio addon protocol routes (manifest, stream, catalog, meta, play) with CORS and token-scoped paths.
 - [`server/sse.js`](server/sse.js) — Shared SSE snapshot hub (single timer, client cap, backpressure drops).
 - [`server/ratelimit.js`](server/ratelimit.js) — In-memory per-IP token-bucket rate limiter.
-- [`server/index.js`](server/index.js) — Express server, token auth, origin guard, SSE endpoint, security headers, static `public/` + SPA fallback.
+- [`server/session.js`](server/session.js) — Signed session tokens (HMAC-SHA256 payload with expiry + nonce), `fm_session` cookie serialization/parsing, safe `next` redirect validation.
+- [`server/index.js`](server/index.js) — Express server, login/session/logout routes, cookie/Bearer API guard with same-origin CSRF check, page redirect guard, SSE endpoint, security headers, static `public/` + SPA fallback.

@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { DEFAULT_DESIFLIX_BASE_URL, DEFAULT_HDHUB_BASE_URL } from './providers.js';
 import { DEFAULT_HDPLAY4U_BASE_URL, DEFAULT_HDPLAY4U_SALT } from './hdplay4u.js';
+import { DEFAULT_SESSION_TTL_HOURS } from './session.js';
 
 export const GiB = 1024 ** 3;
 export const MiB = 1024 ** 2;
@@ -293,12 +294,18 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     console.warn('[config] PUBLIC_BASE_URL is invalid (must be an http/https URL without credentials); ignoring');
   }
 
+  const sessionTtlRaw = parseIntOrDefault(env.SESSION_TTL_HOURS, DEFAULT_SESSION_TTL_HOURS);
+  const sessionTtlHours = sessionTtlRaw > 0 ? sessionTtlRaw : DEFAULT_SESSION_TTL_HOURS;
+  const sessionSecret = String(env.SESSION_SECRET || '').trim();
+
   return {
     port: parseIntOrDefault(env.PORT, 8080),
     host,
     publicBaseUrl,
     accessToken,
     accessTokenGenerated,
+    sessionSecret,
+    sessionTtlHours,
     allowedHosts: String(env.ALLOWED_HOSTS || '')
       .split(',')
       .map((item) => item.trim())
@@ -352,6 +359,7 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     rateLimitDlPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_DL_PER_MIN, 600)),
     rateLimitSsePerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_SSE_PER_MIN, 30)),
     rateLimitHealthPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_HEALTH_PER_MIN, 240)),
+    rateLimitLoginPerMin: Math.max(0, parseIntOrDefault(env.RATE_LIMIT_LOGIN_PER_MIN, 5)),
 
     maxConcurrentStreams: Math.min(1000, Math.max(1, parseIntOrDefault(env.MAX_CONCURRENT_STREAMS, 16))),
     maxStreamsPerIp: Math.min(100, Math.max(1, parseIntOrDefault(env.MAX_STREAMS_PER_IP, 4))),
