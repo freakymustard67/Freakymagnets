@@ -154,6 +154,32 @@ export function registerStremioRoutes(app, {
       const meta = parseMediaMeta(type, id);
 
       const streams = result.streams.map((stream) => {
+        const providerLabel = stream.providerLabel || stream.provider || 'Stream';
+        const qualityParts = [stream.quality, stream.hdr, stream.codec].filter(Boolean).join(' ');
+        const titleLines = [
+          stream.kind === 'hls' ? (stream.title || stream.filename) : stream.filename,
+          [qualityParts, stream.sizeLabel, stream.seeders > 0 ? `👤 ${stream.seeders}` : ''].filter(Boolean).join(' | '),
+          stream.languages?.length ? stream.languages.join(', ') : '',
+        ].filter(Boolean);
+
+        // HLS streams (e.g. HDPlay4u) are served directly through the signed HLS proxy
+        // with Referer/Origin headers and proper MIME types instead of /stremio/play.
+        if (stream.kind === 'hls') {
+          const hlsUrl = stream.proxyUrl
+            ? `${baseUrl}${stream.proxyUrl}`
+            : stream.url;
+          return {
+            name: `Freakymagnets · ${providerLabel}`,
+            description: titleLines.join('\n'),
+            url: hlsUrl,
+            behaviorHints: {
+              filename: stream.filename,
+              notWebReady: false,
+              bingeGroup: `freakymagnets-hls-${stream.quality || 'auto'}`,
+            },
+          };
+        }
+
         const payload = stream.kind === 'direct'
           ? {
             k: 'direct',
@@ -178,14 +204,6 @@ export function registerStremioRoutes(app, {
         params.set('p', encodePayload(payload));
         const playUrl = `${baseUrl}/stremio${tokenPrefix}/play/${stream.jobId}/${encodeURIComponent(stream.filename)}?${params.toString()}`;
 
-        const qualityParts = [stream.quality, stream.hdr, stream.codec].filter(Boolean).join(' ');
-        const titleLines = [
-          stream.filename,
-          [qualityParts, stream.sizeLabel, stream.seeders > 0 ? `👤 ${stream.seeders}` : ''].filter(Boolean).join(' | '),
-          stream.languages?.length ? stream.languages.join(', ') : '',
-        ].filter(Boolean);
-
-        const providerLabel = stream.providerLabel || stream.provider || 'Stream';
         const behaviorHints = {
           filename: stream.filename,
           notWebReady: false,

@@ -8,6 +8,7 @@ import { DiskCacheManager } from './cache.js';
 import { UpstreamClient, UpstreamValidationError } from './upstream.js';
 import { LeecherManager } from './leecher.js';
 import { registerStremioRoutes } from './stremio.js';
+import { createHlsSigner, registerHlsProxyRoutes } from './hls-proxy.js';
 import { SseHub } from './sse.js';
 import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
 import { isValidJobId } from './torrent-parser.js';
@@ -188,6 +189,8 @@ export function createApp({
     maintenanceIntervalMs,
   }).init();
 
+  const hlsSigner = createHlsSigner(config.accessToken || '');
+
   const upstream = new UpstreamClient({
     cinemetaBaseUrl: config.cinemetaBaseUrl,
     torrentioBaseUrl: config.torrentioBaseUrl,
@@ -195,6 +198,9 @@ export function createApp({
     cometBaseUrl: config.cometBaseUrl,
     hdhubBaseUrl: config.hdhubBaseUrl,
     desiflixBaseUrl: config.desiflixBaseUrl,
+    hdplay4uBaseUrl: config.hdplay4uBaseUrl,
+    hdplay4uSalt: config.hdplay4uSalt,
+    hlsSigner,
     fetchImpl,
   });
 
@@ -490,6 +496,13 @@ export function createApp({
 
   app.route('/dl/:id').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
   app.route('/dl/:id/:filename').get(streamConcurrencyMiddleware, handleStream).head(handleStream);
+
+  // Signed HLS proxy for referer-gated / disguised-MIME streams (e.g. HDPlay4u)
+  registerHlsProxyRoutes(app, {
+    signer: hlsSigner,
+    fetchImpl,
+    dlLimiter,
+  });
 
   // Stremio addon protocol (manifest, stream, catalog, meta, play)
   registerStremioRoutes(app, {

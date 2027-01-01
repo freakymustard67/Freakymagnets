@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { DEFAULT_DESIFLIX_BASE_URL, DEFAULT_HDHUB_BASE_URL } from './providers.js';
+import { DEFAULT_HDPLAY4U_BASE_URL, DEFAULT_HDPLAY4U_SALT } from './hdplay4u.js';
 
 export const GiB = 1024 ** 3;
 export const MiB = 1024 ** 2;
@@ -320,6 +321,13 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     cometBaseUrl: stripTrailingSlash(env.COMET_BASE_URL || 'https://comet.elfhosted.com'),
     hdhubBaseUrl: stripTrailingSlash(env.HDHUB_BASE_URL || DEFAULT_HDHUB_BASE_URL),
     desiflixBaseUrl: stripTrailingSlash(env.DESIFLIX_BASE_URL || DEFAULT_DESIFLIX_BASE_URL),
+    hdplay4uBaseUrl: (() => {
+      const raw = String(env.HDPLAY4U_BASE_URL ?? '').trim();
+      if (env.HDPLAY4U_ENABLED === '0' || String(env.HDPLAY4U_ENABLED || '').toLowerCase() === 'false') return '';
+      if (/^(off|none|disabled|false|0)$/i.test(raw)) return '';
+      return stripTrailingSlash(raw || DEFAULT_HDPLAY4U_BASE_URL);
+    })(),
+    hdplay4uSalt: String(env.HDPLAY4U_SALT || '').trim() || DEFAULT_HDPLAY4U_SALT,
     cinemetaBaseUrl: stripTrailingSlash(env.CINEMETA_BASE_URL || 'https://v3-cinemeta.strem.io'),
     stremioPlayWaitMs: Math.max(0, parseIntOrDefault(env.STREMIO_PLAY_WAIT_MS, 60000)),
 

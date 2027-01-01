@@ -19,6 +19,7 @@ export function buildProviders({
   cometBaseUrl = '',
   hdhubBaseUrl = '',
   desiflixBaseUrl = '',
+  hdplay4uBaseUrl = '',
 } = {}) {
   const providers = [];
   const torrentioBase = stripTrailingSlash(torrentioBaseUrl);
@@ -42,6 +43,10 @@ export function buildProviders({
   if (desiflixBase) {
     providers.push({ id: 'desiflix', label: 'DesiFlix', baseUrl: desiflixBase });
   }
+  const hdplay4uBase = stripTrailingSlash(hdplay4uBaseUrl);
+  if (hdplay4uBase) {
+    providers.push({ id: 'hdplay4u', label: 'HDPlay4u', kind: 'hdplay4u', baseUrl: hdplay4uBase });
+  }
   return providers;
 }
 
@@ -62,9 +67,11 @@ export function mergeProviderStreams(entries) {
   const streams = [];
   for (const entry of entries) {
     for (const stream of entry.streams) {
-      const key = stream.kind === 'direct'
-        ? `url:${stream.url}`
-        : `torrent:${stream.infoHash}:${stream.fileIdx ?? 'auto'}`;
+      const key = stream.kind === 'hls'
+        ? `hls:${stream.sourceUrl || stream.url}`
+        : stream.kind === 'direct'
+          ? `url:${stream.url}`
+          : `torrent:${stream.infoHash}:${stream.fileIdx ?? 'auto'}`;
       if (seen.has(key)) continue;
       seen.add(key);
       streams.push(stream);

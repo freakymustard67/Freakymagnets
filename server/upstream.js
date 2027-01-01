@@ -1,5 +1,6 @@
 import { parseStreamEntry, sortStreams } from './torrent-parser.js';
 import { buildProviders, mergeProviderStreams, providerStreamUrl } from './providers.js';
+import { DEFAULT_HDPLAY4U_SALT, fetchHdplay4uStreams } from './hdplay4u.js';
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const META_TTL_MS = 10 * 60 * 1000;
@@ -61,6 +62,9 @@ export class UpstreamClient {
     cometBaseUrl,
     hdhubBaseUrl = '',
     desiflixBaseUrl = '',
+    hdplay4uBaseUrl = '',
+    hdplay4uSalt = DEFAULT_HDPLAY4U_SALT,
+    hlsSigner = null,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     fetchImpl = globalThis.fetch,
   }) {
@@ -70,6 +74,9 @@ export class UpstreamClient {
     this.cometBaseUrl = String(cometBaseUrl || '').replace(/\/+$/, '');
     this.hdhubBaseUrl = String(hdhubBaseUrl || '').replace(/\/+$/, '');
     this.desiflixBaseUrl = String(desiflixBaseUrl || '').replace(/\/+$/, '');
+    this.hdplay4uBaseUrl = String(hdplay4uBaseUrl || '').replace(/\/+$/, '');
+    this.hdplay4uSalt = String(hdplay4uSalt || '').trim() || DEFAULT_HDPLAY4U_SALT;
+    this.hlsSigner = hlsSigner;
     this.timeoutMs = timeoutMs;
     this.fetchImpl = fetchImpl;
     this.providers = buildProviders({
@@ -78,6 +85,7 @@ export class UpstreamClient {
       cometBaseUrl: this.cometBaseUrl,
       hdhubBaseUrl: this.hdhubBaseUrl,
       desiflixBaseUrl: this.desiflixBaseUrl,
+      hdplay4uBaseUrl: this.hdplay4uBaseUrl,
     });
 
     this.catalogCache = new TtlCache(300);
@@ -296,6 +304,18 @@ export class UpstreamClient {
     }
 
     const settled = await Promise.allSettled(providers.map(async (provider) => {
+      if (provider.kind === 'hdplay4u') {
+        const streams = await fetchHdplay4uStreams({
+          type: validType,
+          id: validId,
+          baseUrl: provider.baseUrl,
+          salt: this.hdplay4uSalt,
+          timeoutMs: this.timeoutMs,
+          fetchImpl: this.fetchImpl,
+          signer: this.hlsSigner,
+        });
+        return { provider, streams };
+      }
       const url = providerStreamUrl(provider, validType, validId);
       const data = await this._fetchJson(url, this.timeoutMs);
       const rawStreams = Array.isArray(data?.streams) ? data.streams : [];

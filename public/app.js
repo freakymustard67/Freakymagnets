@@ -388,6 +388,10 @@ function jobStreamKey(infoHash, fileIdx) {
 }
 
 function findJobForStream(stream) {
+  if (stream.kind === 'hls') return null;
+  if (stream.kind === 'direct' && stream.jobId) {
+    return state.jobs.find((j) => j.id === stream.jobId) || null;
+  }
   const key = jobStreamKey(stream.infoHash, stream.fileIdx);
   return state.jobs.find((j) => jobStreamKey(j.infoHash, j.fileIdx) === key) || null;
 }
@@ -1239,8 +1243,19 @@ function streamsHeadingSuffix() {
 
 function renderStreamsSectionHtml() {
   const headingSuffix = streamsHeadingSuffix();
+  const sourceLabel = (() => {
+    switch (state.streamsSource) {
+      case 'comet': return 'Comet Fallback';
+      case 'hdplay4u': return 'HDPlay4u';
+      case 'hdhub': return 'HDHub';
+      case 'desiflix': return 'DesiFlix';
+      case 'merged': return 'Merged Sources';
+      case 'torrentio': return 'Torrentio';
+      default: return state.streamsSource || '';
+    }
+  })();
   const sourceBadge = state.streamsSource
-    ? `<span class="source-badge${state.streamsSource === 'comet' ? ' is-fallback' : ''}">${esc(state.streamsSource === 'comet' ? 'Comet Fallback' : 'Torrentio')}</span>`
+    ? `<span class="source-badge${state.streamsSource === 'comet' ? ' is-fallback' : ''}">${esc(sourceLabel)}</span>`
     : '';
   const warningHtml = state.streamsWarning
     ? `<div class="warning-banner">${esc(state.streamsWarning)}</div>`
@@ -1392,6 +1407,27 @@ function getStreamCardState(stream, origIdx) {
   let actionsHtml = '';
   let actionsSig = '';
 
+  if (stream.kind === 'hls') {
+    const canNativeHls = Boolean(
+      typeof el.playerVideo?.canPlayType === 'function' &&
+      el.playerVideo.canPlayType('application/vnd.apple.mpegurl'),
+    );
+    const playBtnHtml = canNativeHls
+      ? `<button type="button" class="btn btn-ready btn-sm" data-stream-play-hls="${origIdx}">Play HLS</button>`
+      : '';
+    return {
+      cardStateClass: 'is-ready',
+      statusText: '● Instant HLS stream (proxy)',
+      statusClass: 'is-ready',
+      actionsHtml: `
+        ${playBtnHtml}
+        <button type="button" class="btn btn-primary btn-sm" data-stream-copy-hls="${origIdx}">Copy HLS Link</button>
+      `,
+      actionsSig: `hls|${origIdx}|${canNativeHls ? 1 : 0}`,
+      sig: `hls|${stream.jobId || origIdx}`,
+    };
+  }
+
   if (job && job.status === 'ready') {
     kind = 'ready';
     statusText = '● Ready in cache';
@@ -1439,12 +1475,14 @@ function renderStreamCard(stream, origIdx) {
   const res = normalizeResolution(stream);
   const hdr = normalizeHdr(stream);
   const seeds = Number(stream.seeders);
-  const hasSeeds = Number.isFinite(seeds);
+  const hasSeeds = stream.kind !== 'hls' && stream.kind !== 'direct' && Number.isFinite(seeds);
   const size = stream.sizeLabel || (stream.sizeBytes ? formatBytes(stream.sizeBytes) : '');
   const languages = formatArrayOrString(stream.languages, 4);
   const provider = stream.provider || '';
   const codec = stream.codec || '';
-  const subtitle = stream.filename || stream.rawTitle || stream.title || stream.rawName || '';
+  const subtitle = stream.kind === 'hls'
+    ? (stream.title || stream.filename || '')
+    : (stream.filename || stream.rawTitle || stream.title || stream.rawName || '');
   const resClass = res === '4K' ? 'spill-4k' : res === '1080p' ? 'spill-1080p' : res === '720p' ? 'spill-720p' : '';
   const seedClass = hasSeeds
     ? seeds >= 50
@@ -1454,9 +1492,12 @@ function renderStreamCard(stream, origIdx) {
         : 'spill-seeds-low'
     : '';
   const st = getStreamCardState(stream, origIdx);
+  const streamKey = stream.kind === 'hls' || stream.kind === 'direct'
+    ? String(stream.jobId || stream.url || origIdx)
+    : jobStreamKey(stream.infoHash, stream.fileIdx);
 
   return `
-    <div class="stream-card${st.cardStateClass ? ` ${st.cardStateClass}` : ''}" data-stream-key="${esc(jobStreamKey(stream.infoHash, stream.fileIdx))}" data-stream-index="${origIdx}" data-stream-sig="${esc(st.sig)}" data-stream-actions-sig="${esc(st.actionsSig)}">
+    <div class="stream-card${st.cardStateClass ? ` ${st.cardStateClass}` : ''}" data-stream-key="${esc(streamKey)}" data-stream-index="${origIdx}" data-stream-sig="${esc(st.sig)}" data-stream-actions-sig="${esc(st.actionsSig)}">
       <div class="stream-info">
         <div class="stream-pills">
           ${res ? `<span class="spill ${resClass}">${esc(res)}</span>` : ''}
@@ -1557,18 +1598,29 @@ async function startLeechFromStream(index, btnEl) {
   }
 
   try {
-    const payload = {
-      magnet: stream.magnet || undefined,
-      infoHash: stream.infoHash || undefined,
-      fileIdx: stream.fileIdx !== undefined && stream.fileIdx !== null ? stream.fileIdx : undefined,
-      title: meta?.name || stream.filename || stream.title || 'Untitled',
-      filename: stream.filename || undefined,
-      type: meta?.type || state.catalogType,
-      imdbId: meta?.id || undefined,
-      season: meta?.type === 'series' && ep ? ep.season : undefined,
-      episode: meta?.type === 'series' && ep ? ep.episode : undefined,
-      poster: meta?.poster || undefined,
-    };
+    const payload = stream.kind === 'direct'
+      ? {
+        url: stream.url,
+        title: meta?.name || stream.filename || stream.title || 'Untitled',
+        filename: stream.filename || undefined,
+        type: meta?.type || state.catalogType,
+        imdbId: meta?.id || undefined,
+        season: meta?.type === 'series' && ep ? ep.season : undefined,
+        episode: meta?.type === 'series' && ep ? ep.episode : undefined,
+        poster: meta?.poster || undefined,
+      }
+      : {
+        magnet: stream.magnet || undefined,
+        infoHash: stream.infoHash || undefined,
+        fileIdx: stream.fileIdx !== undefined && stream.fileIdx !== null ? stream.fileIdx : undefined,
+        title: meta?.name || stream.filename || stream.title || 'Untitled',
+        filename: stream.filename || undefined,
+        type: meta?.type || state.catalogType,
+        imdbId: meta?.id || undefined,
+        season: meta?.type === 'series' && ep ? ep.season : undefined,
+        episode: meta?.type === 'series' && ep ? ep.episode : undefined,
+        poster: meta?.poster || undefined,
+      };
     const data = await apiFetch('/api/leech', { method: 'POST', body: payload });
     if (data.job) upsertJob(data.job);
     if (data.job && data.job.status === 'error') {
@@ -2583,6 +2635,34 @@ function bindEvents() {
       if (stream) {
         const magnet = stream.magnet || (stream.infoHash ? `magnet:?xt=urn:btih:${stream.infoHash}` : '');
         copyText(magnet, 'Magnet link copied!');
+      }
+      return;
+    }
+    const copyHlsBtn = evt.target.closest('[data-stream-copy-hls]');
+    if (copyHlsBtn) {
+      const stream = state.streams[Number(copyHlsBtn.dataset.streamCopyHls)];
+      if (stream) {
+        const raw = stream.proxyUrl || stream.url || '';
+        const abs = /^https?:\/\//i.test(raw) ? raw : `${window.location.origin}${raw.startsWith('/') ? '' : '/'}${raw}`;
+        copyText(abs, 'HLS stream link copied!');
+      }
+      return;
+    }
+    const playHlsBtn = evt.target.closest('[data-stream-play-hls]');
+    if (playHlsBtn) {
+      const stream = state.streams[Number(playHlsBtn.dataset.streamPlayHls)];
+      if (stream) {
+        const raw = stream.proxyUrl || stream.url || '';
+        const abs = /^https?:\/\//i.test(raw) ? raw : `${window.location.origin}${raw.startsWith('/') ? '' : '/'}${raw}`;
+        state.playerJobId = null;
+        el.playerModalTitle.textContent = state.activeMeta?.name || stream.title || 'HLS Stream';
+        el.playerModalFilename.textContent = stream.title || stream.filename || abs;
+        el.playerDownloadBtn.href = abs;
+        el.playerErrorDownloadBtn.href = abs;
+        el.playerError.hidden = true;
+        el.playerVideo.src = abs;
+        openModal(el.playerModal, { focus: el.playerModal.querySelector('[data-close-modal="playerModal"]') });
+        el.playerVideo.play().catch(() => {});
       }
       return;
     }
