@@ -92,6 +92,29 @@ export function isValidInfoHash(input) {
   }
 }
 
+export const MAX_FILE_IDX = 1_000_000;
+
+/**
+ * Strictly validate a user-supplied fileIdx.
+ * Accepts omitted values (null), safe non-negative integers, or decimal-digit strings.
+ * Throws on booleans, floats, negatives, hex/exponent strings, or out-of-range values.
+ */
+export function parseFileIdx(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  let value;
+  if (typeof raw === 'number') {
+    value = raw;
+  } else if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    value = Number(raw);
+  } else {
+    throw new Error('Invalid fileIdx: expected a non-negative integer');
+  }
+  if (!Number.isSafeInteger(value) || value < 0 || value > MAX_FILE_IDX) {
+    throw new Error('Invalid fileIdx: expected a non-negative integer');
+  }
+  return value;
+}
+
 /**
  * Build a deterministic, path-safe job ID for an infoHash + optional fileIdx.
  */
@@ -101,10 +124,14 @@ export function jobIdFor(infoHash, fileIdx = null) {
     return `${hash}-auto`;
   }
   const idx = Number(fileIdx);
-  if (!Number.isInteger(idx) || idx < 0) {
+  if (!Number.isSafeInteger(idx) || idx < 0 || idx > MAX_FILE_IDX) {
     return `${hash}-auto`;
   }
-  return `${hash}-${idx}`;
+  const id = `${hash}-${idx}`;
+  if (!isValidJobId(id)) {
+    throw new Error('Failed to generate a valid job ID');
+  }
+  return id;
 }
 
 export function isValidJobId(id) {

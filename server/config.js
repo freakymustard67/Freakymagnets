@@ -272,6 +272,7 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     downloadLimit: downloadLimitRaw > 0 ? downloadLimitRaw : -1,
     uploadLimit: uploadLimitRaw > 0 ? uploadLimitRaw : -1,
     metadataTimeoutMs: Math.max(5000, parseIntOrDefault(env.METADATA_TIMEOUT_MS, 90000)),
+    stallTimeoutMs: Math.max(5000, parseIntOrDefault(env.STALL_TIMEOUT_MS, 120000)),
   };
 }
 

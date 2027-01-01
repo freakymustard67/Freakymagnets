@@ -8,6 +8,7 @@ import {
   jobIdFor,
   mimeTypeForFilename,
   normalizeInfoHash,
+  parseFileIdx,
   parseMagnet,
   safeEncodeURIComponent,
   safeFilename,
@@ -48,6 +49,15 @@ function buildContentDisposition(filename, download) {
   return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
+const RESTART_INTERRUPTED_MESSAGE = 'Download was interrupted by a server restart; start the job again to resume.';
+
+function httpError(statusCode, message, publicMessage = message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.publicMessage = publicMessage;
+  return err;
+}
+
 export class LeecherManager {
   constructor({
     cache,
@@ -55,6 +65,8 @@ export class LeecherManager {
     downloadLimit = -1,
     uploadLimit = -1,
     metadataTimeoutMs = 90_000,
+    stallTimeoutMs = 120_000,
+    progressIntervalMs = 1000,
     webTorrentFactory = null,
   }) {
     this.cache = cache;
@@ -62,10 +74,11 @@ export class LeecherManager {
     this.downloadLimit = downloadLimit;
     this.uploadLimit = uploadLimit;
     this.metadataTimeoutMs = metadataTimeoutMs;
+    this.stallTimeoutMs = stallTimeoutMs;
+    this.progressIntervalMs = progressIntervalMs;
     this.webTorrentFactory = webTorrentFactory;
 
-    this.client = null;
-    this.clientPromise = null;
+    this.clients = new Set();
     this.jobs = new Map();
     this.activeStreamCounts = new Map();
     this.torrentStreamCounts = new Map();
@@ -80,100 +93,154 @@ export class LeecherManager {
     };
   }
 
+  _restoredJob(entry, magnet, overrides = {}) {
+    return {
+      id: entry.id,
+      infoHash: entry.infoHash,
+      fileIdx: entry.fileIdx ?? null,
+      magnet,
+      title: entry.title || entry.filename || entry.id,
+      filename: entry.filename || '',
+      relativeFilePath: entry.relativeFilePath || null,
+      type: entry.type || '',
+      imdbId: entry.imdbId || '',
+      season: entry.season ?? null,
+      episode: entry.episode ?? null,
+      poster: entry.poster || '',
+      status: 'ready',
+      progress: 1,
+      downloadedBytes: entry.sizeBytes || 0,
+      totalBytes: entry.sizeBytes || 0,
+      downloadSpeed: 0,
+      uploadSpeed: 0,
+      peers: 0,
+      etaSeconds: 0,
+      error: null,
+      createdAt: entry.createdAt,
+      lastAccessedAt: entry.lastAccessedAt,
+      torrent: null,
+      targetFile: null,
+      metadataTimer: null,
+      progressTimer: null,
+      pendingDestroy: false,
+      finalized: true,
+      client: null,
+      lastProgressAt: 0,
+      lastDownloadedBytes: 0,
+      ...overrides,
+    };
+  }
+
   /**
-   * Restore completed cached items into the job view on startup.
+   * Restore cached jobs into the job view on startup.
+   * Completed entries with a file on disk become ready jobs; stale partials are
+   * reconciled to error jobs with a persisted reason instead of lingering as
+   * 202-forever cache-only entries.
    */
   init() {
+    let changed = false;
     for (const entry of this.cache.listEntries()) {
-      const filePath = this.cache.resolveEntryFile(entry);
-      if (entry.status === 'ready' && filePath && fs.existsSync(filePath)) {
-        if (!isValidInfoHash(entry.infoHash)) {
-          console.warn(`[leecher] skipping cached entry ${entry.id}: invalid or missing infoHash`);
-          continue;
-        }
-        let magnet;
-        try {
-          magnet = buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename });
-        } catch (err) {
-          console.warn(`[leecher] skipping cached entry ${entry.id}: ${err.message}`);
-          continue;
-        }
+      if (!isValidInfoHash(entry.infoHash)) {
+        console.warn(`[leecher] skipping cached entry ${entry.id}: invalid or missing infoHash`);
+        continue;
+      }
+      let magnet;
+      try {
+        magnet = buildMagnet({ infoHash: entry.infoHash, name: entry.title || entry.filename });
+      } catch (err) {
+        console.warn(`[leecher] skipping cached entry ${entry.id}: ${err.message}`);
+        continue;
+      }
+
+      if (entry.status === 'ready') {
+        const filePath = this.cache.resolveEntryFile(entry);
+        if (!filePath || !fs.existsSync(filePath)) continue;
         let size = entry.sizeBytes;
         try {
           size = fs.statSync(filePath).size;
         } catch {
           // keep recorded size
         }
-        this.jobs.set(entry.id, {
-          id: entry.id,
-          infoHash: entry.infoHash,
-          fileIdx: entry.fileIdx ?? null,
-          magnet,
-          title: entry.title || entry.filename || entry.id,
+        this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
           filename: entry.filename || path.basename(filePath),
-          relativeFilePath: entry.relativeFilePath,
-          type: entry.type || '',
-          imdbId: entry.imdbId || '',
-          season: entry.season ?? null,
-          episode: entry.episode ?? null,
-          poster: entry.poster || '',
-          status: 'ready',
-          progress: 1,
           downloadedBytes: size,
           totalBytes: size,
-          downloadSpeed: 0,
-          uploadSpeed: 0,
-          peers: 0,
-          etaSeconds: 0,
-          error: null,
-          createdAt: entry.createdAt,
-          lastAccessedAt: entry.lastAccessedAt,
-          torrent: null,
-          targetFile: null,
-          metadataTimer: null,
-          progressTimer: null,
-          pendingDestroy: false,
-          finalized: true,
-        });
+        }));
+        continue;
+      }
+
+      if (entry.status === 'error') {
+        const message = entry.error || 'Torrent download failed';
+        this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
+          status: 'error',
+          progress: 0,
+          totalBytes: 0,
+          etaSeconds: null,
+          error: message,
+        }));
+        continue;
+      }
+
+      if (entry.status === 'resolving' || entry.status === 'downloading' || entry.status === 'partial') {
+        const message = entry.error || RESTART_INTERRUPTED_MESSAGE;
+        this.cache.upsertEntry({ id: entry.id, status: 'error', error: message });
+        changed = true;
+        this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
+          status: 'error',
+          progress: 0,
+          totalBytes: 0,
+          etaSeconds: null,
+          error: message,
+        }));
       }
     }
+    if (changed) this.cache.saveSync();
     return this;
   }
 
-  async _getClient() {
-    if (this.client) return this.client;
-    if (this.clientPromise) return this.clientPromise;
-
-    this.clientPromise = (async () => {
-      let instance;
-      if (this.webTorrentFactory) {
-        instance = await this.webTorrentFactory();
-      } else {
-        const mod = await import('webtorrent');
-        const WebTorrent = mod.default || mod;
-        instance = new WebTorrent({
-          dht: true,
-          tracker: true,
-          maxConns: this.maxConns,
-          downloadLimit: this.downloadLimit,
-          uploadLimit: this.uploadLimit,
-        });
-      }
-
-      instance.on('error', (err) => {
-        console.error('[leecher] WebTorrent client error:', err?.message || err);
+  async _createClient() {
+    let instance;
+    if (this.webTorrentFactory) {
+      instance = await this.webTorrentFactory();
+    } else {
+      const mod = await import('webtorrent');
+      const WebTorrent = mod.default || mod;
+      instance = new WebTorrent({
+        dht: true,
+        tracker: true,
+        maxConns: this.maxConns,
+        downloadLimit: this.downloadLimit,
+        uploadLimit: this.uploadLimit,
       });
-
-      this.client = instance;
-      return instance;
-    })();
-
-    try {
-      return await this.clientPromise;
-    } catch (err) {
-      this.clientPromise = null;
-      throw err;
     }
+    if (!instance || typeof instance.add !== 'function') {
+      throw new Error('Torrent engine factory returned an invalid client');
+    }
+
+    instance.on?.('error', (err) => {
+      console.error('[leecher] WebTorrent client error:', err?.message || err);
+    });
+
+    this.clients.add(instance);
+    return instance;
+  }
+
+  _destroyClientInstance(client) {
+    if (!client) return;
+    this.clients.delete(client);
+    try {
+      if (!client.destroyed) client.destroy(() => {});
+    } catch {
+      // ignore destroy errors
+    }
+  }
+
+  _maybeDestroyClient(client) {
+    if (!client) return;
+    for (const job of this.jobs.values()) {
+      if (job.client === client) return;
+    }
+    this._destroyClientInstance(client);
   }
 
   _hasActiveStreams(id) {
@@ -283,16 +350,42 @@ export class LeecherManager {
     }
   }
 
-  _destroyTorrent(job, { destroyStore = false } = {}) {
+  _clearMetadataTimer(job) {
+    if (job.metadataTimer) {
+      clearTimeout(job.metadataTimer);
+      job.metadataTimer = null;
+    }
+  }
+
+  _startMetadataTimer(job) {
+    this._clearMetadataTimer(job);
+    job.metadataTimer = setTimeout(() => {
+      job.metadataTimer = null;
+      if (job.finalized || job.status !== 'resolving') return;
+      const seconds = Math.max(1, Math.round(this.metadataTimeoutMs / 1000));
+      this._failJob(job, `Timed out waiting for torrent metadata after ${seconds}s.`);
+    }, this.metadataTimeoutMs);
+    if (typeof job.metadataTimer.unref === 'function') {
+      job.metadataTimer.unref();
+    }
+  }
+
+  _destroyTorrent(job, { destroyStore = false, destroyClient = true } = {}) {
     const torrent = job.torrent;
-    if (!torrent) return;
     job.torrent = null;
     job.targetFile = null;
     job.pendingDestroy = false;
-    try {
-      torrent.destroy({ destroyStore }, () => {});
-    } catch {
-      // ignore destroy errors
+    if (torrent) {
+      try {
+        torrent.destroy({ destroyStore }, () => {});
+      } catch {
+        // ignore destroy errors
+      }
+    }
+    const client = job.client;
+    if (client && destroyClient) {
+      job.client = null;
+      this._maybeDestroyClient(client);
     }
   }
 
@@ -307,6 +400,15 @@ export class LeecherManager {
     const videoFiles = files.filter((f) => isVideoFilename(f.name));
     const pool = videoFiles.length > 0 ? videoFiles : files;
     return pool.reduce((best, candidate) => (candidate.length > best.length ? candidate : best), pool[0]);
+  }
+
+  _isOwnFileComplete(job) {
+    const file = job.targetFile;
+    if (!file) return false;
+    const total = file.length || 0;
+    if (total <= 0) return false;
+    const downloaded = file.downloaded || 0;
+    return downloaded >= total || (typeof file.progress === 'number' && file.progress >= 1);
   }
 
   _syncJobProgress(job) {
@@ -332,6 +434,21 @@ export class LeecherManager {
       ? Math.ceil(remaining / job.downloadSpeed)
       : (remaining === 0 && total > 0 ? 0 : null);
 
+    if (job.status === 'downloading') {
+      if (downloaded > (job.lastDownloadedBytes || 0)) {
+        job.lastDownloadedBytes = downloaded;
+        job.lastProgressAt = Date.now();
+      } else if (
+        this.stallTimeoutMs > 0 &&
+        job.lastProgressAt &&
+        Date.now() - job.lastProgressAt >= this.stallTimeoutMs
+      ) {
+        const seconds = Math.max(1, Math.round(this.stallTimeoutMs / 1000));
+        this._failJob(job, `Download stalled: no data received for ${seconds}s.`);
+        return;
+      }
+    }
+
     this.cache.upsertEntry({
       id: job.id,
       sizeBytes: downloaded,
@@ -339,7 +456,7 @@ export class LeecherManager {
       lastAccessedAt: job.lastAccessedAt,
     });
 
-    if (total > 0 && (downloaded >= total || file.progress >= 1 || torrent.done)) {
+    if (this._isOwnFileComplete(job)) {
       this._finalizeJob(job);
     }
   }
@@ -388,6 +505,7 @@ export class LeecherManager {
       episode: job.episode,
       sizeBytes: finalSize,
       status: 'ready',
+      error: null,
       lastAccessedAt: job.lastAccessedAt,
     });
     this.cache.saveSync();
@@ -404,6 +522,7 @@ export class LeecherManager {
   _failJob(job, message) {
     if (job.finalized || job.status === 'ready') return;
     this._clearTimers(job);
+    job.finalized = true;
     job.status = 'error';
     job.error = message || 'Torrent failed';
     job.downloadSpeed = 0;
@@ -413,6 +532,7 @@ export class LeecherManager {
     this.cache.upsertEntry({
       id: job.id,
       status: 'error',
+      error: job.error,
       lastAccessedAt: job.lastAccessedAt,
     });
     this._destroyTorrent(job, { destroyStore: false });
@@ -420,28 +540,39 @@ export class LeecherManager {
 
   /**
    * Start (or deduplicate) a leeching job.
+   * Each active job owns an isolated WebTorrent client/torrent instance and its
+   * own store directory, so jobs sharing an infoHash can never reconfigure or
+   * destroy each other's torrent.
    */
   async startJob(input = {}, baseUrl = '') {
     let infoHash;
     let magnet;
     let parsedName = '';
 
-    if (input.magnet) {
-      const parsed = parseMagnet(input.magnet);
-      infoHash = parsed.infoHash;
-      magnet = parsed.magnet;
-      parsedName = parsed.name;
-    } else if (input.infoHash) {
-      infoHash = normalizeInfoHash(input.infoHash);
-      magnet = buildMagnet({ infoHash, name: input.filename || input.title || '' });
-    } else {
-      throw new Error('Either magnet or infoHash is required');
+    try {
+      if (input.magnet) {
+        const parsed = parseMagnet(input.magnet);
+        infoHash = parsed.infoHash;
+        magnet = parsed.magnet;
+        parsedName = parsed.name;
+      } else if (input.infoHash) {
+        infoHash = normalizeInfoHash(input.infoHash);
+        magnet = buildMagnet({ infoHash, name: input.filename || input.title || '' });
+      } else {
+        throw new Error('Either magnet or infoHash is required');
+      }
+    } catch (err) {
+      err.statusCode = 400;
+      throw err;
     }
 
-    const rawIdx = input.fileIdx;
-    const fileIdx = rawIdx !== undefined && rawIdx !== null && rawIdx !== '' && Number.isInteger(Number(rawIdx)) && Number(rawIdx) >= 0
-      ? Number(rawIdx)
-      : null;
+    let fileIdx;
+    try {
+      fileIdx = parseFileIdx(input.fileIdx);
+    } catch (err) {
+      err.statusCode = 400;
+      throw err;
+    }
 
     const id = jobIdFor(infoHash, fileIdx);
     const now = Date.now();
@@ -466,8 +597,9 @@ export class LeecherManager {
         return { job: this._serializeJob(existing, baseUrl), reused: true };
       } else if (existing.status === 'error') {
         // Retry cleanly on explicit user request
-        this._destroyTorrent(existing, { destroyStore: false });
+        this._clearTimers(existing);
         this.jobs.delete(id);
+        this._destroyTorrent(existing, { destroyStore: false });
       }
     }
 
@@ -507,6 +639,9 @@ export class LeecherManager {
           progressTimer: null,
           pendingDestroy: false,
           finalized: true,
+          client: null,
+          lastProgressAt: 0,
+          lastDownloadedBytes: 0,
         };
         this.jobs.set(id, restored);
         this.cache.touch(id);
@@ -514,10 +649,53 @@ export class LeecherManager {
       }
     }
 
+    if (this.closing) {
+      throw httpError(503, 'Server is shutting down');
+    }
+
     // 3. Evict LRU cache space before starting a new download
     this.cache.enforceCap({ protectedIds: this.getProtectedIds([id]) });
 
-    const entryDir = this.cache.ensureEntryDir(id);
+    // 4. Acquire an isolated client before persisting any job state so a
+    //    torrent-engine failure can never leave a zombie `resolving` job.
+    let client;
+    try {
+      client = await this._createClient();
+    } catch (err) {
+      throw httpError(
+        503,
+        `Torrent engine unavailable: ${err?.message || err}`,
+        'Torrent engine unavailable',
+      );
+    }
+
+    if (this.closing) {
+      this._destroyClientInstance(client);
+      throw httpError(503, 'Server is shutting down');
+    }
+
+    // Another request may have created the same job while the client was loading.
+    const concurrent = this.jobs.get(id);
+    if (concurrent) {
+      this._destroyClientInstance(client);
+      if (concurrent.status !== 'error') {
+        concurrent.lastAccessedAt = Date.now();
+        this.cache.touch(id);
+        return { job: this._serializeJob(concurrent, baseUrl), reused: true };
+      }
+      this._clearTimers(concurrent);
+      this.jobs.delete(id);
+      this._destroyTorrent(concurrent, { destroyStore: false });
+    }
+
+    let entryDir;
+    try {
+      entryDir = this.cache.ensureEntryDir(id);
+    } catch (err) {
+      this._destroyClientInstance(client);
+      throw err;
+    }
+
     const filename = safeFilename(input.filename || parsedName || input.title, `${infoHash.slice(0, 8)}.mkv`);
 
     const job = {
@@ -550,6 +728,9 @@ export class LeecherManager {
       progressTimer: null,
       pendingDestroy: false,
       finalized: false,
+      client,
+      lastProgressAt: 0,
+      lastDownloadedBytes: 0,
     };
 
     this.jobs.set(id, job);
@@ -566,31 +747,14 @@ export class LeecherManager {
       episode: job.episode,
       sizeBytes: 0,
       status: 'resolving',
+      error: null,
       createdAt: now,
       lastAccessedAt: now,
     });
 
-    const client = await this._getClient();
-    if (this.closing || !this.jobs.has(id)) {
-      return { job: this._serializeJob(job, baseUrl), reused: false };
-    }
-
-    // Avoid duplicate infoHash collisions inside WebTorrent client
-    const existingTorrent = typeof client.get === 'function' ? await client.get(infoHash) : null;
-    if (existingTorrent) {
-      // Reuse existing torrent handle cleanly by selecting target file on it
-      this._attachTorrent(job, existingTorrent);
-      return { job: this._serializeJob(job, baseUrl), reused: true };
-    }
-
-    job.metadataTimer = setTimeout(() => {
-      if (job.status === 'resolving' && (!job.torrent || (job.torrent.numPeers || 0) === 0)) {
-        this._failJob(job, 'Timed out waiting for torrent metadata (0 peers found).');
-      }
-    }, this.metadataTimeoutMs);
-    if (typeof job.metadataTimer.unref === 'function') {
-      job.metadataTimer.unref();
-    }
+    // Unconditional wall-clock metadata timeout: one silent connected peer can
+    // no longer keep a job resolving forever.
+    this._startMetadataTimer(job);
 
     try {
       const torrent = client.add(magnet, {
@@ -599,7 +763,7 @@ export class LeecherManager {
       });
       this._attachTorrent(job, torrent);
     } catch (err) {
-      this._failJob(job, `Failed to start torrent: ${err.message}`);
+      this._failJob(job, `Failed to start torrent: ${err?.message || err}`);
     }
 
     return { job: this._serializeJob(job, baseUrl), reused: false };
@@ -610,15 +774,14 @@ export class LeecherManager {
 
     const onError = (err) => {
       if (job.finalized || job.status === 'ready') return;
+      if (job.torrent !== torrent) return;
       this._failJob(job, err?.message || 'Torrent error');
     };
 
     const onReady = () => {
       if (job.finalized || !this.jobs.has(job.id) || job.status === 'error') return;
-      if (job.metadataTimer) {
-        clearTimeout(job.metadataTimer);
-        job.metadataTimer = null;
-      }
+      if (job.torrent !== torrent) return;
+      this._clearMetadataTimer(job);
 
       // Deselect everything first to avoid downloading extra files from season packs
       try {
@@ -647,6 +810,8 @@ export class LeecherManager {
       job.filename = safeFilename(targetFile.name, job.filename);
       job.totalBytes = targetFile.length || 0;
       job.status = 'downloading';
+      job.lastProgressAt = Date.now();
+      job.lastDownloadedBytes = targetFile.downloaded || 0;
 
       // Evict LRU cache now that exact file size is known
       this.cache.enforceCap({
@@ -664,11 +829,11 @@ export class LeecherManager {
       });
 
       // Select only the target file (WebTorrent prioritizes sequential streaming)
-      targetFile.select();
+      if (typeof targetFile.select === 'function') targetFile.select();
 
       this._syncJobProgress(job);
       if (!job.finalized && !job.progressTimer) {
-        job.progressTimer = setInterval(() => this._syncJobProgress(job), 1000);
+        job.progressTimer = setInterval(() => this._syncJobProgress(job), this.progressIntervalMs);
         if (typeof job.progressTimer.unref === 'function') {
           job.progressTimer.unref();
         }
@@ -682,11 +847,11 @@ export class LeecherManager {
       torrent.once('ready', onReady);
     }
     torrent.on('done', () => {
-      if (!job.finalized) {
-        this._syncJobProgress(job);
-        if (job.targetFile && (job.targetFile.downloaded >= job.targetFile.length || torrent.done)) {
-          this._finalizeJob(job);
-        }
+      if (job.finalized || job.status === 'error') return;
+      if (job.torrent !== torrent) return;
+      this._syncJobProgress(job);
+      if (!job.finalized && this._isOwnFileComplete(job)) {
+        this._finalizeJob(job);
       }
     });
   }
@@ -718,7 +883,10 @@ export class LeecherManager {
     const disposition = buildContentDisposition(filename, download);
 
     if (status === 'error') {
-      res.status(502).json({ error: job?.error || 'Torrent download failed', status: 'error' });
+      res.status(502).json({
+        error: job?.error || cacheEntry?.error || 'Torrent download failed',
+        status: 'error',
+      });
       return;
     }
 
@@ -847,13 +1015,22 @@ export class LeecherManager {
       return;
     }
 
-    // 3. Still resolving metadata
-    if (status === 'resolving') {
+    // 3. Still resolving metadata (only while a live job owns the entry)
+    if (status === 'resolving' && job) {
       res.status(202);
       res.setHeader('Retry-After', '2');
       res.json({
         status: 'resolving',
         message: 'Resolving torrent metadata...',
+      });
+      return;
+    }
+
+    // Stale cache-only entries (no live job) must not look like an active download.
+    if (!job && (status === 'resolving' || status === 'downloading' || status === 'partial')) {
+      res.status(409).json({
+        error: 'Download is not active; start the job again',
+        status: 'inactive',
       });
       return;
     }
@@ -869,8 +1046,8 @@ export class LeecherManager {
     const job = this.jobs.get(id);
     if (job) {
       this._clearTimers(job);
-      this._destroyTorrent(job, { destroyStore: false });
       this.jobs.delete(id);
+      this._destroyTorrent(job, { destroyStore: false });
     }
     this.cache.removeEntry(id);
     this.cache.saveSync();
@@ -879,34 +1056,39 @@ export class LeecherManager {
 
   async shutdown() {
     this.closing = true;
+    const clients = new Set();
     for (const job of this.jobs.values()) {
       this._clearTimers(job);
+      if (job.client) {
+        clients.add(job.client);
+        job.client = null;
+      }
       if (job.torrent) {
-        this._destroyTorrent(job, { destroyStore: false });
+        this._destroyTorrent(job, { destroyStore: false, destroyClient: false });
       }
     }
-    if (this.client) {
-      const client = this.client;
-      this.client = null;
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 3000);
-        if (typeof timer.unref === 'function') timer.unref();
-        try {
-          if (client.destroyed) {
-            clearTimeout(timer);
-            resolve();
-            return;
-          }
-          client.destroy(() => {
-            clearTimeout(timer);
-            resolve();
-          });
-        } catch {
+    for (const client of this.clients) {
+      clients.add(client);
+    }
+    this.clients.clear();
+    await Promise.all([...clients].map((client) => new Promise((resolve) => {
+      const timer = setTimeout(resolve, 3000);
+      if (typeof timer.unref === 'function') timer.unref();
+      try {
+        if (client.destroyed) {
           clearTimeout(timer);
           resolve();
+          return;
         }
-      });
-    }
+        client.destroy(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    })));
     this.cache.stop();
   }
 }

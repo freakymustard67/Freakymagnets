@@ -142,6 +142,7 @@ export class DiskCacheManager {
         episode: null,
         sizeBytes: 0,
         status: 'partial',
+        error: null,
         createdAt: now,
         lastAccessedAt: now,
       });
@@ -208,6 +209,7 @@ export class DiskCacheManager {
         episode: item.episode ?? null,
         sizeBytes: Number.isFinite(item.sizeBytes) ? Math.max(0, Math.floor(item.sizeBytes)) : 0,
         status: item.status || 'partial',
+        error: typeof item.error === 'string' && item.error ? item.error : null,
         createdAt: item.createdAt || Date.now(),
         lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
       });
@@ -339,6 +341,9 @@ export class DiskCacheManager {
         ? Math.max(0, Math.floor(Number(data.sizeBytes) || 0))
         : (existing?.sizeBytes ?? 0),
       status: data.status ?? existing?.status ?? 'resolving',
+      error: data.error !== undefined
+        ? (typeof data.error === 'string' && data.error ? data.error : null)
+        : (existing?.error ?? null),
       createdAt: existing?.createdAt ?? data.createdAt ?? now,
       lastAccessedAt: data.lastAccessedAt ?? existing?.lastAccessedAt ?? now,
     };

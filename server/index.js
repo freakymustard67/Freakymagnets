@@ -90,6 +90,7 @@ export function createApp({
     downloadLimit: config.downloadLimit,
     uploadLimit: config.uploadLimit,
     metadataTimeoutMs: config.metadataTimeoutMs,
+    stallTimeoutMs: config.stallTimeoutMs ?? 120_000,
     webTorrentFactory,
   }).init();
 
@@ -184,8 +185,10 @@ export function createApp({
       res.status(reused ? 200 : 202).json({ job, reused });
     } catch (err) {
       if (
+        err.statusCode === 400 ||
         err.message?.includes('Invalid magnet') ||
         err.message?.includes('Invalid infoHash') ||
+        err.message?.includes('Invalid fileIdx') ||
         err.message?.includes('required')
       ) {
         res.status(400).json({ error: err.message });
