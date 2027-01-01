@@ -510,9 +510,18 @@ export function createApp({
     res.status(404).json({ error: 'Download endpoint not found' });
   });
 
-  // Static frontend assets
+  // Static frontend assets (revalidate so deploys never pair new HTML with stale JS/CSS)
   if (fs.existsSync(publicDir)) {
-    app.use(express.static(publicDir, { index: 'index.html', dotfiles: 'ignore' }));
+    app.use(express.static(publicDir, {
+      index: 'index.html',
+      dotfiles: 'ignore',
+      maxAge: 0,
+      setHeaders: (res, filePath) => {
+        if (/\.(?:html|js|mjs|css)$/i.test(filePath)) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        }
+      },
+    }));
   }
 
   // SPA fallback
@@ -523,6 +532,7 @@ export function createApp({
     }
     const indexPath = path.join(publicDir, 'index.html');
     if (fs.existsSync(indexPath)) {
+      res.setHeader('Cache-Control', 'no-cache, must-revalidate');
       res.sendFile(indexPath);
       return;
     }
