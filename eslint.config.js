@@ -3,7 +3,7 @@ import globals from "globals";
 
 export default [
   {
-    ignores: ["node_modules/**", "data/**", ".cache/**", "coverage/**"],
+    ignores: ["node_modules/**", "data/**", ".cache/**", "coverage/**", "public/vendor/**"],
   },
   js.configs.recommended,
   {

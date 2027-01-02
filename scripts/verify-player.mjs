@@ -752,13 +752,29 @@ async function clickMenuItem(page, index) {
 }
 
 async function closeOpenMenus(page) {
-  await page.keyboard.press('Escape').catch(() => {});
-  await page.evaluate(() => {
+  const closed = await page.evaluate(() => {
     const modal = document.querySelector('#playerModal');
-    if (!modal) return;
-    const stage = modal.querySelector('.player-stage') || modal;
-    stage.click?.();
+    if (!modal) return 0;
+    const isOpen = (el) => !el.hidden && !el.closest('[hidden]');
+    const openPops = Array.from(modal.querySelectorAll('.fp-menu-pop')).filter(isOpen);
+    if (openPops.length > 0) {
+      for (const pop of openPops) {
+        const btn = pop.closest('.fp-menu')?.querySelector('.fp-menu-btn');
+        if (btn) btn.click();
+        else pop.hidden = true;
+      }
+      return openPops.length;
+    }
+    // Generic fallback for other player skins: click any expanded menu trigger.
+    const expanded = Array.from(modal.querySelectorAll('button[aria-expanded="true"]')).filter(
+      (btn) => isOpen(btn) && btn.getBoundingClientRect().width > 0,
+    );
+    for (const btn of expanded) btn.click();
+    return expanded.length;
   });
+  // With no menu open, Escape would close the modal and clicking the video
+  // would toggle playback in a custom player, so leave the player untouched.
+  if (closed === 0) return;
   await sleep(150);
 }
 
@@ -835,6 +851,8 @@ async function runHlsScenario(page, telemetry, ctx) {
     const mediaBefore = telemetry.mediaRequests.length;
     await clickMenuItem(page, targetIndex);
     await sleep(400);
+    await clickPlayerMenuButton(page, 'audio');
+    await sleep(200);
     items = await readMenuItems(page);
     const switched = items.find((item) => item.text === target.text) || items[targetIndex];
     assert(isChecked(switched), `audio item "${target.text}" not marked checked after switch`, items);
@@ -927,6 +945,8 @@ async function runHlsScenario(page, telemetry, ctx) {
     const mediaBefore = telemetry.mediaRequests.length;
     await clickMenuItem(page, pickIndex);
     await sleep(500);
+    await clickPlayerMenuButton(page, 'quality');
+    await sleep(200);
     items = await readMenuItems(page);
     const switched = items.find((item) => item.text === target.text) || items[pickIndex];
     assert(isChecked(switched), `quality item "${target.text}" not marked checked after switch`, items);
@@ -961,16 +981,92 @@ async function runHlsScenario(page, telemetry, ctx) {
     return { levels: items.map((i) => i.text), switchedTo: target.text };
   });
 
-  await runCheck('controls work: native controls, seek, fullscreen/PiP when exposed', async () => {
+  await runCheck('controls work: custom play/pause, seek bar, volume, fullscreen/PiP buttons', async () => {
     const state = await readVideoState(page);
-    assert(state.controls === true, 'video element does not expose native controls');
+    assert(state.controls === false, 'native video controls should be replaced by the custom player UI');
+    const ui = await page.evaluate(() => {
+      const modal = document.querySelector('#playerModal');
+      const root = modal?.querySelector('.fp-root');
+      if (!root) return { ok: false, reason: 'missing .fp-root' };
+      const visible = (el) => {
+        if (!el || el.hidden) return false;
+        const rect = el.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      return {
+        ok: true,
+        playBtn: visible(root.querySelector('.fp-play-btn')),
+        progress: visible(root.querySelector('.fp-progress[role="slider"]')),
+        volume: Boolean(root.querySelector('.fp-volume-slider')),
+        muteBtn: visible(root.querySelector('.fp-mute-btn')),
+        fsBtn: visible(root.querySelector('.fp-fs-btn')),
+        speedMenu: visible(root.querySelector('[data-fp-menu="speed"] .fp-menu-btn')),
+        buttons: Array.from(root.querySelectorAll('button')).map((btn) =>
+          (btn.getAttribute('aria-label') || btn.title || btn.dataset?.playerAction || btn.textContent || '').trim(),
+        ),
+      };
+    });
+    assert(ui.ok && ui.playBtn && ui.progress && ui.volume && ui.muteBtn && ui.fsBtn && ui.speedMenu, 'custom player controls missing', ui);
+    assert(ui.buttons.some((label) => /fullscreen/i.test(label)), 'no fullscreen control exposed', ui.buttons);
+    assert(ui.buttons.some((label) => /mute|unmute/i.test(label)), 'no mute control exposed', ui.buttons);
+
+    // Keep short fixtures (and streams near the end) in a playable window.
+    await page.evaluate(async () => {
+      const video = document.querySelector('#playerVideo');
+      if (!video) return;
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      if (video.ended || (duration > 0 && duration - video.currentTime < 4)) {
+        video.currentTime = Math.min(1, duration * 0.2);
+        await video.play().catch(() => {});
+      }
+    });
+
+    // Pause / resume via the custom play button.
+    await page.evaluate(() => document.querySelector('#playerModal .fp-play-btn')?.click());
+    const pausedState = await waitForValue(
+      () => readVideoState(page),
+      (s) => s && s.paused,
+      { timeout: 6000, label: 'pause via custom play button' },
+    );
+    await page.evaluate(() => document.querySelector('#playerModal .fp-play-btn')?.click());
+    await waitForValue(
+      () => readVideoState(page),
+      (s) => s && !s.paused,
+      { timeout: 10000, label: 'resume via custom play button' },
+    );
+
+    // Mute / unmute via the custom mute button.
+    await page.evaluate(() => document.querySelector('#playerModal .fp-mute-btn')?.click());
+    await waitForValue(
+      () => page.evaluate(() => Boolean(document.querySelector('#playerVideo')?.muted)),
+      (muted) => muted === true,
+      { timeout: 4000, label: 'mute via custom button' },
+    );
+    await page.evaluate(() => document.querySelector('#playerModal .fp-mute-btn')?.click());
+    await waitForValue(
+      () => page.evaluate(() => Boolean(document.querySelector('#playerVideo')?.muted)),
+      (muted) => muted === false,
+      { timeout: 4000, label: 'unmute via custom button' },
+    );
+
+    // Seek via the custom progress slider (pointer click at 45%).
     const seeked = await page.evaluate(async () => {
       const video = document.querySelector('#playerVideo');
-      if (!video) return null;
-      const duration = Number.isFinite(video.duration) ? video.duration : 12;
-      const target = Math.max(1, Math.min(duration - 1.5, video.currentTime + 2));
-      const before = video.currentTime;
-      video.currentTime = target;
+      const progress = document.querySelector('#playerModal .fp-progress');
+      if (!video || !progress) return null;
+      const rect = progress.getBoundingClientRect();
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        clientX: rect.left + rect.width * 0.45,
+        clientY: rect.top + rect.height / 2,
+        pointerId: 1,
+        pointerType: 'mouse',
+        button: 0,
+      };
+      progress.dispatchEvent(new PointerEvent('pointerdown', opts));
+      progress.dispatchEvent(new PointerEvent('pointerup', opts));
       await new Promise((resolve) => {
         const done = () => {
           video.removeEventListener('seeked', done);
@@ -979,40 +1075,34 @@ async function runHlsScenario(page, telemetry, ctx) {
         video.addEventListener('seeked', done);
         setTimeout(done, 4000);
       });
-      return { before, target, after: video.currentTime };
+      const duration = Number.isFinite(video.duration) ? video.duration : 0;
+      return { duration, currentTime: video.currentTime, ratio: duration > 0 ? video.currentTime / duration : 0 };
     });
-    assert(seeked && seeked.after >= seeked.target - 1.0, 'video did not seek', seeked);
+    assert(seeked && seeked.duration > 0 && seeked.ratio > 0.3 && seeked.ratio < 0.65, 'custom seek bar did not seek', seeked);
     const resumed = await waitForValue(
       () => readVideoState(page),
-      (s) => s && !s.paused && s.currentTime > seeked.after - 0.5,
+      (s) => s && !s.paused && s.currentTime > seeked.currentTime - 0.5,
       { timeout: 12000, label: 'playback after seek' },
     );
     assert(resumed.audioDecoded > 0, 'audio stopped decoding after seek', resumed.audioDecoded);
 
-    // Optional overlay controls exposed by the player (fullscreen / PiP / mute).
-    const overlay = await page.evaluate(() => {
-      const modal = document.querySelector('#playerModal');
-      if (!modal) return [];
-      return Array.from(modal.querySelectorAll('button'))
-        .filter((btn) => {
-          const rect = btn.getBoundingClientRect();
-          const label = `${btn.getAttribute('aria-label') || ''} ${btn.title || ''} ${btn.dataset?.playerAction || ''} ${btn.textContent || ''}`;
-          return rect.width > 0 && rect.height > 0 && /fullscreen|picture-in-picture|pip|mute|volume/i.test(label);
-        })
-        .map((btn) => `${btn.getAttribute('aria-label') || btn.title || btn.dataset?.playerAction || btn.textContent || ''}`.trim());
-    });
-    return { seeked, overlayControls: overlay };
+    const overlay = ui.buttons.filter((label) => /fullscreen|picture-in-picture|pip|mute|volume/i.test(label));
+    return { seeked, pausedAt: Number(pausedState.currentTime.toFixed(2)), overlayControls: overlay };
   });
 
   await runCheck('closing the modal destroys the player and stops media requests', async () => {
     const requestsBeforeClose = telemetry.mediaRequests.length;
     await page.click('#playerModal [data-close-modal="playerModal"]');
-    await page.waitForSelector('#playerModal[hidden]', { timeout: 5000 });
+    await page.waitForSelector('#playerModal[hidden]', { state: 'hidden', timeout: 5000 });
     await sleep(300);
     const state = await readVideoState(page);
     assert(state.paused, 'video is still playing after closing the modal');
-    assert(!state.currentSrc, `video still has a media source after close: ${state.currentSrc}`);
     assert(!state.srcAttr, `video still has a src attribute after close: ${state.srcAttr}`);
+    assert(state.readyState === 0, `video still has loaded media after close (readyState ${state.readyState})`);
+    const playerRootState = await page.evaluate(
+      () => document.querySelector('#playerModal .fp-root')?.dataset.state || null,
+    );
+    assert(playerRootState === 'idle', `player root is not idle after close: ${playerRootState}`);
     const requestsAtClose = telemetry.mediaRequests.length;
     await sleep(1800);
     const lateRequests = telemetry.mediaRequests.slice(requestsAtClose);
@@ -1045,6 +1135,17 @@ async function runHlsScenario(page, telemetry, ctx) {
 }
 
 async function runDirectScenario(page, telemetry, ctx) {
+  // The detail modal stays open behind the player modal; close it so the
+  // catalog card is clickable again.
+  await page.evaluate(() => {
+    const detail = document.querySelector('#detailModal');
+    if (detail && !detail.hidden) {
+      detail.querySelector('[data-close-modal="detailModal"]')?.click();
+    }
+  });
+  await page.waitForSelector('#detailModal[hidden]', { state: 'hidden', timeout: 5000 }).catch(() => {});
+  await sleep(200);
+
   await runCheck('direct MP4 stream plays with audio and without HLS menus', async () => {
     await page.click(`[data-meta-id="${ctx.titleId}"]`);
     await page.waitForSelector('#detailModal:not([hidden])', { timeout: 10000 });
@@ -1061,7 +1162,21 @@ async function runDirectScenario(page, telemetry, ctx) {
       (s) => s && s.currentTime > t0 + 0.3 && (audio0 === null || s.audioDecoded >= audio0) && s.audioDecoded > 0,
       { timeout: 12000, label: 'direct MP4 advancing with audio' },
     );
-    assert(after.controls === true, 'direct MP4 video lost native controls');
+    const customUi = await page.evaluate(() => {
+      const modal = document.querySelector('#playerModal');
+      const root = modal?.querySelector('.fp-root');
+      return {
+        root: Boolean(root),
+        playBtn: Boolean(root?.querySelector('.fp-play-btn')),
+        progress: Boolean(root?.querySelector('.fp-progress')),
+        videoControls: document.querySelector('#playerVideo')?.controls,
+      };
+    });
+    assert(
+      customUi.root && customUi.playBtn && customUi.progress && customUi.videoControls === false,
+      'direct MP4 lost the custom player controls',
+      customUi,
+    );
     const menus = await page.evaluate(() => {
       const modal = document.querySelector('#playerModal');
       if (!modal) return [];
@@ -1081,11 +1196,12 @@ async function runDirectScenario(page, telemetry, ctx) {
 
   await runCheck('closing the direct player clears the video', async () => {
     await page.click('#playerModal [data-close-modal="playerModal"]');
-    await page.waitForSelector('#playerModal[hidden]', { timeout: 5000 });
+    await page.waitForSelector('#playerModal[hidden]', { state: 'hidden', timeout: 5000 });
     await sleep(300);
     const state = await readVideoState(page);
     assert(state.paused, 'direct video still playing after close');
-    assert(!state.currentSrc, `direct video still has a source: ${state.currentSrc}`);
+    assert(!state.srcAttr, `direct video still has a src attribute after close: ${state.srcAttr}`);
+    assert(state.readyState === 0, `direct video still has loaded media after close (readyState ${state.readyState})`);
     return 'cleared';
   });
 
