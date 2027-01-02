@@ -12,7 +12,8 @@
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js",
     "coverage": "node --test --experimental-test-coverage --test-coverage-lines=70 --test-coverage-branches=45 --test-coverage-functions=65 tests/*.test.js",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "verify:offload": "node scripts/verify-github-offload.mjs"
   },
   "dependencies": {
     "express": "^5.1.0",
