@@ -1023,7 +1023,35 @@ function isMainModule() {
   return path.resolve(process.argv[1]) === path.resolve(__filename);
 }
 
+function isBenignPeerCrashError(err) {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  if (code === 'UTP_ECONNRESET' || code === 'ECONNRESET' || code === 'EPIPE') return true;
+  if (msg.includes('UTP_ECONNRESET')) return true;
+  if (msg.includes("Cannot read properties of null (reading '_debugId')") && String(err.stack || '').includes('webtorrent')) {
+    return true;
+  }
+  return false;
+}
+
 if (isMainModule()) {
+  process.on('uncaughtException', (err) => {
+    if (isBenignPeerCrashError(err)) {
+      console.warn('[server] suppressed benign peer/webtorrent error:', err?.code || err?.message);
+      return;
+    }
+    console.error('[server] fatal uncaughtException:', err);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (err) => {
+    if (isBenignPeerCrashError(err)) {
+      console.warn('[server] suppressed benign peer/webtorrent rejection:', err?.code || err?.message);
+      return;
+    }
+    console.error('[server] unhandledRejection:', err);
+  });
+
   const { app, leecher, config, sseHub, pool } = createApp();
   if (config.accessTokenGenerated) {
     console.warn(

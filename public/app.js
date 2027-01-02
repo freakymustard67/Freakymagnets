@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102i';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102j';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,8 +8,8 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js?v=20270102i';
-import { createPoolController } from './pool.js?v=20270102i';
+} from './offload.js?v=20270102j';
+import { createPoolController } from './pool.js?v=20270102j';
 
 const GENRES = [
   'All',
@@ -2257,6 +2257,7 @@ function renderJobCardSkeleton(job) {
             <span class="job-offload-btn-label">Restore</span>
           </button>
           <button type="button" class="btn btn-secondary btn-sm" data-job-pool-move="${esc(job.id)}" hidden>Move to Pool</button>
+          <button type="button" class="btn btn-primary btn-sm" data-job-resume="${esc(job.id)}" hidden>Resume</button>
           <span class="job-actions-spacer"></span>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
         </div>
@@ -2449,6 +2450,13 @@ function patchJobCard(card, job) {
     setHidden(releaseLink, !href);
     if (href) setAttr(releaseLink, 'href', href);
     else if (releaseLink.hasAttribute('href')) releaseLink.removeAttribute('href');
+  }
+
+  const resumeBtn = card.querySelector('[data-job-resume]');
+  if (resumeBtn) {
+    if (resumeBtn.dataset.jobResume !== job.id) resumeBtn.dataset.jobResume = job.id;
+    const canResume = status === 'error' && Boolean(job.magnet || job.infoHash || job.sourceUrl);
+    setHidden(resumeBtn, !canResume);
   }
 
   const deleteBtn = card.querySelector('[data-job-delete]');
@@ -3213,6 +3221,37 @@ function bindEvents() {
         showOffloadBlockedToast(jobId);
         return;
       }
+      return;
+    }
+    const resumeBtn = evt.target.closest('[data-job-resume]');
+    if (resumeBtn) {
+      const job = findJobById(resumeBtn.dataset.jobResume);
+      if (!job) return;
+      resumeBtn.disabled = true;
+      resumeBtn.textContent = 'Resuming…';
+      const body = {
+        title: job.title || '',
+        poster: job.poster || '',
+        type: job.type || '',
+        imdbId: job.imdbId || '',
+        season: job.season ?? undefined,
+        episode: job.episode ?? undefined,
+      };
+      if (job.sourceUrl) body.url = job.sourceUrl;
+      else if (job.magnet) body.magnet = job.magnet;
+      else if (job.infoHash) body.infoHash = job.infoHash;
+      if (job.fileIdx !== null && job.fileIdx !== undefined) body.fileIdx = job.fileIdx;
+      apiFetch('/api/leech', { method: 'POST', body })
+        .then((res) => {
+          if (res.job) upsertJob(res.job);
+          showToast(`Resuming “${job.title || 'download'}”…`, 'success');
+          renderDownloads();
+        })
+        .catch((err) => showToast(err?.message || 'Failed to resume download', 'error'))
+        .finally(() => {
+          resumeBtn.disabled = false;
+          resumeBtn.textContent = 'Resume';
+        });
       return;
     }
     const delBtn = evt.target.closest('[data-job-delete]');

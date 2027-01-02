@@ -252,6 +252,9 @@ export class LeecherManager {
       instance = new WebTorrent({
         dht: true,
         tracker: true,
+        utp: false,
+        natUpnp: false,
+        natPmp: false,
         maxConns: this.maxConns,
         downloadLimit: this.downloadLimit,
         uploadLimit: this.uploadLimit,
