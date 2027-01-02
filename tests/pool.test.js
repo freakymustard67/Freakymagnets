@@ -195,8 +195,24 @@ describe('multi-box storage pool', () => {
       assert.equal(job.totalBytes, data.length);
       assert.equal(job.storageNode.nodeId, 'cobalt');
 
-      // Direct public /dl URL transparently proxies Range requests from peer
-      const dlResp = await fetch(`${appUrl}/dl/${jobId}/movie.mp4`, {
+      // Direct public /dl URL returns 1-hop 302 redirect (365-day TTL) to peer node!
+      const redirResp = await fetch(`${appUrl}/dl/${jobId}/movie.mp4`, {
+        redirect: 'manual',
+      });
+      assert.equal(redirResp.status, 302);
+      const loc = redirResp.headers.get('location');
+      assert.ok(loc && loc.startsWith(`${peerUrl}/dl/${jobId}/movie.mp4?`), `unexpected redirect: ${loc}`);
+      const locUrl = new URL(loc);
+      const exp = Number(locUrl.searchParams.get('exp'));
+      assert.ok(exp - Math.floor(Date.now() / 1000) > 360 * 24 * 3600, 'TTL should be ~365 days');
+
+      // Following redirect hits peer directly with Range 206
+      const directRange = await fetch(loc, { headers: { Range: 'bytes=6-9' } });
+      assert.equal(directRange.status, 206);
+      assert.equal(await directRange.text(), 'POOL');
+
+      // ?proxy=1 fallback still works cleanly
+      const dlResp = await fetch(`${appUrl}/dl/${jobId}/movie.mp4?proxy=1`, {
         headers: { Range: 'bytes=6-9' },
       });
       assert.equal(dlResp.status, 206);
@@ -223,6 +239,72 @@ describe('multi-box storage pool', () => {
       assert.equal(pullResp.status, 200);
       assert.equal(fs.readFileSync(path.join(entryDir, 'movie.mp4'), 'utf8'), data.toString('utf8'));
       assert.equal(cache.getEntry(jobId).storageNode, null);
+    } finally {
+      sseHub.closeAll();
+      await leecher.shutdown();
+    }
+  });
+
+  it('splits oversized files across multiple peer boxes and streams Range requests seamlessly across boundaries', async () => {
+    const p1Dir = makeTempDir('fm-split1-');
+    const p2Dir = makeTempDir('fm-split2-');
+    const appDir = makeTempDir('fm-splitapp-');
+    tempDirs.push(p1Dir, p2Dir, appDir);
+
+    const secret = 'split-secret-abc123456';
+    const { server: s1 } = createStorageNodeServer({ dataDir: p1Dir, secret, nodeId: 'box1', label: 'box1', quotaBytes: 20, reserveBytes: 0 });
+    const { server: s2 } = createStorageNodeServer({ dataDir: p2Dir, secret, nodeId: 'box2', label: 'box2', quotaBytes: 25, reserveBytes: 0 });
+    servers.push(s1, s2);
+    const u1 = await listenServer(s1);
+    const u2 = await listenServer(s2);
+
+    const config = loadConfig({
+      CACHE_DIR: path.join(appDir, 'cache'),
+      HOST: '127.0.0.1',
+      ACCESS_TOKEN: 'admin-split-token',
+      MIN_FREE_DISK_BYTES: '0',
+    }, { skipDotEnv: true });
+
+    const { app, cache, leecher, sseHub, pool } = createApp({ config, maintenanceIntervalMs: 0 });
+    pool.chunkBytes = 1024;
+    const appServer = http.createServer(app);
+    servers.push(appServer);
+    const appUrl = await listenServer(appServer);
+    const authHeaders = { Authorization: 'Bearer admin-split-token', 'Content-Type': 'application/json' };
+
+    try {
+      await fetch(`${appUrl}/api/pool/nodes`, {
+        method: 'POST', headers: authHeaders,
+        body: JSON.stringify({ id: 'box1', label: 'box1', url: u1, secret, quotaBytes: 20 }),
+      });
+      await fetch(`${appUrl}/api/pool/nodes`, {
+        method: 'POST', headers: authHeaders,
+        body: JSON.stringify({ id: 'box2', label: 'box2', url: u2, secret, quotaBytes: 25 }),
+      });
+
+      const jobId = `d-${crypto.randomBytes(20).toString('hex')}`;
+      const entryDir = cache.ensureEntryDir(jobId);
+      const data = Buffer.from('0123456789ABCDEFGHIJabcdefghijKLMNOPQ'); // 37 bytes > either box alone!
+      fs.writeFileSync(path.join(entryDir, 'huge.mkv'), data);
+      cache.upsertEntry({
+        id: jobId, kind: 'direct', filename: 'huge.mkv', relativeFilePath: 'huge.mkv',
+        title: 'Huge Split Movie', sizeBytes: data.length, status: 'ready',
+      });
+      leecher.init();
+
+      const moveResp = await fetch(`${appUrl}/api/pool/move`, {
+        method: 'POST', headers: authHeaders, body: JSON.stringify({ id: jobId }),
+      });
+      assert.equal(moveResp.status, 200);
+      const moveJson = await moveResp.json();
+      assert.equal(moveJson.storageParts.length, 2);
+      assert.equal(fs.existsSync(path.join(entryDir, 'huge.mkv')), false);
+
+      // Stream Range spanning across the box2/box1 boundary (bytes 18-30)
+      const rangeResp = await fetch(`${appUrl}/dl/${jobId}/huge.mkv`, { headers: { Range: 'bytes=18-30' } });
+      assert.equal(rangeResp.status, 206);
+      assert.equal(rangeResp.headers.get('content-range'), `bytes 18-30/${data.length}`);
+      assert.equal(await rangeResp.text(), data.subarray(18, 31).toString('utf8'));
     } finally {
       sseHub.closeAll();
       await leecher.shutdown();

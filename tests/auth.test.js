@@ -516,7 +516,7 @@ describe('M13 security headers', () => {
         "script-src 'self'",
         "connect-src 'self'",
         "img-src 'self' https: data:",
-        "media-src 'self' blob: data:",
+        "media-src 'self' https://*.mustard.loc.cc blob: data:",
         "worker-src 'self' blob:",
         "child-src 'self' blob:",
         "frame-ancestors 'none'",

@@ -186,8 +186,10 @@ export class LeecherManager {
 
       if (entry.status === 'ready') {
         const offloadState = entry.offload?.state;
-        if (offloadState === 'offloaded' || offloadState === 'restoring' || entry.storageNode?.nodeId) {
-          const remoteSize = entry.storageNode?.sizeBytes || entry.offload?.totalBytes || 0;
+        const hasSplit = Array.isArray(entry.storageParts) && entry.storageParts.length > 0;
+        if (offloadState === 'offloaded' || offloadState === 'restoring' || entry.storageNode?.nodeId || hasSplit) {
+          const splitSize = hasSplit ? entry.storageParts.reduce((s, p) => s + (p.sizeBytes || 0), 0) : 0;
+          const remoteSize = splitSize || entry.storageNode?.sizeBytes || entry.offload?.totalBytes || 0;
           this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
             filename: entry.filename || entry.id,
             downloadedBytes: remoteSize,
@@ -360,14 +362,21 @@ export class LeecherManager {
     const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
     const directUrl = `${prefix}/dl/${job.id}/${encodedName}`;
     const downloadUrl = `${directUrl}?download=1`;
-    const offload = sanitizeOffloadRecord(this.cache.getEntry(job.id)?.offload);
-    const storageNode = this.cache.getEntry(job.id)?.storageNode || null;
+    const cacheEntryRef = this.cache.getEntry(job.id);
+    const offload = sanitizeOffloadRecord(cacheEntryRef?.offload);
+    const storageNode = cacheEntryRef?.storageNode || null;
+    const storageParts = Array.isArray(cacheEntryRef?.storageParts) && cacheEntryRef.storageParts.length > 0
+      ? cacheEntryRef.storageParts
+      : null;
     const offloadedTotal = offload?.state === 'offloaded' && offload.totalBytes > 0
       ? Math.max(0, Math.floor(offload.totalBytes))
       : 0;
-    const poolTotal = storageNode?.nodeId && storageNode.sizeBytes > 0
-      ? Math.max(0, Math.floor(storageNode.sizeBytes))
+    const splitTotal = storageParts
+      ? storageParts.reduce((s, p) => s + Math.max(0, Math.floor(p.sizeBytes || 0)), 0)
       : 0;
+    const poolTotal = splitTotal || (storageNode?.nodeId && storageNode.sizeBytes > 0
+      ? Math.max(0, Math.floor(storageNode.sizeBytes))
+      : 0);
     const remoteTotal = offloadedTotal || poolTotal;
 
     return {
@@ -401,6 +410,7 @@ export class LeecherManager {
       downloadUrl,
       offload,
       storageNode,
+      storageParts,
       poolTransfer: this.poolManager?.getTransferFor?.(job.id) || null,
     };
   }
@@ -1255,10 +1265,73 @@ export class LeecherManager {
       }
     });
 
+    if (Array.isArray(input.targetNodeIds) && input.targetNodeIds.length > 0) {
+      job.targetNodeIds = input.targetNodeIds;
+    }
     return { job: this._serializeJob(job, baseUrl), reused: false };
   }
 
   async _downloadDirect(job, entryDir) {
+    // When Auto-Pool is active and peers exist, stream direct URLs straight into the
+    // chosen free pool box(es) — splitting automatically if too big for one box!
+    if (this.poolManager?.autoPool && this.poolManager?.hasEnabledPeers?.() && this.fetchImpl === globalThis.fetch) {
+      const controller = job.abortController;
+      const startedAt = Date.now();
+      this.poolManager.movingIds.add(job.id);
+      try {
+        const res = await this.poolManager.streamUrlDirectToPool({
+          id: job.id,
+          url: job.sourceUrl,
+          filename: job.filename,
+          targetNodeIds: job.targetNodeIds || null,
+          signal: controller.signal,
+          onProgress: (uploadedBytes, totalBytes) => {
+            const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+            job.downloadedBytes = uploadedBytes;
+            job.totalBytes = totalBytes || uploadedBytes;
+            job.progress = totalBytes > 0 ? Math.min(0.999, uploadedBytes / totalBytes) : 0;
+            job.downloadSpeed = Math.floor(uploadedBytes / elapsedSec);
+            job.lastAccessedAt = Date.now();
+          },
+        });
+        job.status = 'ready';
+        job.progress = 1;
+        job.downloadedBytes = res.totalBytes;
+        job.totalBytes = res.totalBytes;
+        job.downloadSpeed = 0;
+        job.etaSeconds = 0;
+        job.error = null;
+        job.lastAccessedAt = Date.now();
+        job.finalized = true;
+        this.cache.upsertEntry({
+          id: job.id,
+          kind: 'direct',
+          sourceUrl: job.sourceUrl,
+          infoHash: '',
+          fileIdx: null,
+          relativeFilePath: res.filename,
+          filename: res.filename,
+          title: job.title,
+          poster: job.poster,
+          type: job.type,
+          imdbId: job.imdbId,
+          season: job.season,
+          episode: job.episode,
+          sizeBytes: 0,
+          status: 'ready',
+          error: null,
+          lastAccessedAt: job.lastAccessedAt,
+          storageNode: res.storageNode,
+          storageParts: res.storageParts,
+        });
+        this.cache.saveSync();
+        this._notifyJobWaiters(job);
+        return;
+      } finally {
+        this.poolManager.movingIds.delete(job.id);
+      }
+    }
+
     const finalPath = path.join(entryDir, job.relativeFilePath);
     const partPath = `${finalPath}.part`;
     const controller = job.abortController;
@@ -1849,9 +1922,75 @@ export class LeecherManager {
     const diskPath = this.cache.resolveEntryFile(job?.relativeFilePath ? { id, relativeFilePath: job.relativeFilePath } : cacheEntry);
     const diskReady = status === 'ready' && diskPath && fs.existsSync(diskPath);
 
-    // 1b. Proxy transparently from peer storage pool box if stored remotely
+    // 1b. Multi-part split file across pool boxes (seamless virtual Range streaming)
+    const storageParts = Array.isArray(cacheEntry?.storageParts) && cacheEntry.storageParts.length > 0
+      ? cacheEntry.storageParts
+      : null;
+    if (!diskReady && storageParts && this.poolManager) {
+      const totalSize = storageParts.reduce((s, p) => s + Math.max(0, Math.floor(p.sizeBytes || 0)), 0);
+      const parsed = parseByteRange(req.headers.range, totalSize);
+      if (!parsed.ok) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', disposition);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (parsed.range) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${parsed.range.start}-${parsed.range.end}/${totalSize}`);
+        res.setHeader('Content-Length', String(parsed.range.end - parsed.range.start + 1));
+      } else {
+        res.status(200);
+        res.setHeader('Content-Length', String(totalSize));
+      }
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      if (!this._ensureStreamCapacity(res)) return;
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      const { stream } = this.poolManager.openSplitRangeStream(storageParts, id, {
+        start: parsed.range?.start ?? 0,
+        end: parsed.range?.end ?? null,
+      });
+      this._incrementStream(id);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this._decrementStream(id);
+      };
+      req.on('close', () => {
+        if (typeof stream.abort === 'function') stream.abort();
+        release();
+      });
+      res.on('finish', release);
+      res.on('close', release);
+      stream.on('error', () => {
+        release();
+        if (!res.writableEnded) res.destroy();
+      });
+      stream.pipe(res);
+      return;
+    }
+
+    // 1c. Single-box pool file: 1-hop HMAC-signed 302 redirect (365-day TTL).
+    // Pass ?proxy=1 to force coordinator proxy fallback.
     const storageNode = cacheEntry?.storageNode;
     if (!diskReady && storageNode?.nodeId && this.poolManager) {
+      const forceProxy = req.query?.proxy === '1' || req.query?.proxy === 'true';
+      if (!forceProxy) {
+        const redirectUrl = this.poolManager.buildDirectRedirectUrl(storageNode, id, { download });
+        if (redirectUrl) {
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          res.redirect(302, redirectUrl);
+          return;
+        }
+      }
       let remote;
       try {
         remote = await this.poolManager.openRemoteStream(storageNode, id, {

@@ -56,6 +56,8 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
 
   function renderNodeRow(node) {
     const quota = Number(node.requestedQuotaBytes ?? node.quotaBytes) || 0;
+    const preferredIds = Array.isArray(poolData?.preferredNodeIds) ? poolData.preferredNodeIds : [];
+    const isTargeted = !node.isLocal && (preferredIds.length === 0 || preferredIds.includes(node.id));
     const effectiveQuota = Number(node.quotaBytes) || 0;
     const used = Number(node.usedBytes) || 0;
     const diskFree = Number(node.freeDiskBytes) || 0;
@@ -89,6 +91,7 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
             <span class="pool-status-dot ${statusClass}" title="${esc(node.error || statusLabel)}"></span>
             <span class="pool-node-name">${esc(node.label)}</span>
             <span class="pool-node-badge">${esc(statusLabel)}</span>
+            ${node.isLocal ? '' : `<label class="pool-target-chip" title="Target this box for new downloads and split files"><input type="checkbox" data-pool-target="${esc(node.id)}" ${isTargeted ? 'checked' : ''} /> Target</label>`}
             <span class="pool-node-host">${esc(hostLabel)}</span>
           </div>
           <div class="pool-node-meta">
@@ -189,6 +192,7 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
       const editingInput = active && els.list.contains(active)
         && (active.matches('[data-pool-input]') || active.matches('[data-pool-slider]'));
       const sig = JSON.stringify({
+        preferred: poolData.preferredNodeIds || [],
         nodes: nodes.map((n) => [n.id, n.label, n.enabled, n.online, n.usedBytes, n.quotaBytes, n.requestedQuotaBytes, n.freeDiskBytes, n.fileCount, n.error, n.latencyMs]),
         busy: [...busyIds],
       });
@@ -392,6 +396,24 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
         if (typeof onPoolChanged === 'function') onPoolChanged(poolData);
       } catch (err) {
         showToast(err?.message || 'Failed to add box', 'error');
+      }
+    });
+
+    els.list?.addEventListener('change', async (evt) => {
+      const cb = evt.target.closest('[data-pool-target]');
+      if (!cb) return;
+      const checkedIds = [...els.list.querySelectorAll('[data-pool-target]:checked')].map((el) => el.getAttribute('data-pool-target'));
+      const totalPeers = els.list.querySelectorAll('[data-pool-target]').length;
+      const nextPreferred = checkedIds.length === totalPeers ? [] : checkedIds;
+      try {
+        const res = await apiFetch('/api/pool/settings', {
+          method: 'POST',
+          body: { preferredNodeIds: nextPreferred },
+        });
+        poolData = res.pool;
+        showToast(nextPreferred.length === 0 ? 'Targeting all enabled boxes.' : `Targeting: ${nextPreferred.join(', ')}`, 'info');
+      } catch (err) {
+        showToast(err?.message || 'Failed to update target boxes', 'error');
       }
     });
 

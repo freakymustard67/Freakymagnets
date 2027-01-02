@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102h';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102i';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,8 +8,8 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js?v=20270102h';
-import { createPoolController } from './pool.js?v=20270102h';
+} from './offload.js?v=20270102i';
+import { createPoolController } from './pool.js?v=20270102i';
 
 const GENRES = [
   'All',
@@ -2257,7 +2257,6 @@ function renderJobCardSkeleton(job) {
             <span class="job-offload-btn-label">Restore</span>
           </button>
           <button type="button" class="btn btn-secondary btn-sm" data-job-pool-move="${esc(job.id)}" hidden>Move to Pool</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-job-pool-pull="${esc(job.id)}" hidden>Bring Local</button>
           <span class="job-actions-spacer"></span>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
         </div>
@@ -2422,13 +2421,17 @@ function patchJobCard(card, job) {
   }
   const poolBadge = card.querySelector('[data-job-pool-badge]');
   const onPoolNode = Boolean(job.storageNode?.nodeId);
+  const splitParts = Array.isArray(job.storageParts) && job.storageParts.length > 0 ? job.storageParts : null;
+  const inPool = onPoolNode || Boolean(splitParts);
   const poolTransfer = job.poolTransfer || null;
   if (poolBadge) {
-    setHidden(poolBadge, !onPoolNode && !poolTransfer);
+    setHidden(poolBadge, !inPool && !poolTransfer);
     if (poolTransfer) {
       setText(poolBadge, `Moving → ${poolTransfer.label} (${Math.round((poolTransfer.progress || 0) * 100)}%)`);
+    } else if (splitParts) {
+      setText(poolBadge, `Split · ${splitParts.length} boxes`);
     } else if (onPoolNode) {
-      setText(poolBadge, `On ${job.storageNode.label || job.storageNode.nodeId}`);
+      setText(poolBadge, `On ${job.storageNode.label || job.storageNode.nodeId} · Direct`);
     }
   }
   const hasPeers = Number(state.pool?.peerCount) > 0;
@@ -2436,13 +2439,8 @@ function patchJobCard(card, job) {
   const poolMoveBtn = card.querySelector('[data-job-pool-move]');
   if (poolMoveBtn) {
     if (poolMoveBtn.dataset.jobPoolMove !== job.id) poolMoveBtn.dataset.jobPoolMove = job.id;
-    const showPoolMove = status === 'ready' && hasPeers && !onPoolNode && !offloadState;
+    const showPoolMove = status === 'ready' && hasPeers && !inPool && !offloadState;
     setHidden(poolMoveBtn, !showPoolMove);
-  }
-  const poolPullBtn = card.querySelector('[data-job-pool-pull]');
-  if (poolPullBtn) {
-    if (poolPullBtn.dataset.jobPoolPull !== job.id) poolPullBtn.dataset.jobPoolPull = job.id;
-    setHidden(poolPullBtn, !(status === 'ready' && onPoolNode));
   }
 
   const releaseLink = card.querySelector('[data-job-offload-release]');
@@ -3176,7 +3174,10 @@ function bindEvents() {
       poolMoveBtn.textContent = 'Moving…';
       apiFetch('/api/pool/move', { method: 'POST', body: { id } })
         .then((res) => {
-          showToast(`Moved to ${res.storageNode?.label || 'pool box'}! Direct link still works.`, 'success');
+          const msg = res.storageParts?.length
+            ? `Split across ${res.storageParts.length} pool boxes! Streaming works seamlessly.`
+            : `Moved to ${res.storageNode?.label || 'pool box'}! Direct 1-hop link active.`;
+          showToast(msg, 'success');
           if (res.pool) {
             state.pool = res.pool;
             if (poolController) poolController.load({ refresh: false });
@@ -3188,28 +3189,6 @@ function bindEvents() {
         .finally(() => {
           poolMoveBtn.disabled = false;
           poolMoveBtn.textContent = 'Move to Pool';
-        });
-      return;
-    }
-    const poolPullBtn = evt.target.closest('[data-job-pool-pull]');
-    if (poolPullBtn) {
-      const id = poolPullBtn.dataset.jobPoolPull;
-      poolPullBtn.disabled = true;
-      poolPullBtn.textContent = 'Pulling…';
-      apiFetch('/api/pool/pull', { method: 'POST', body: { id } })
-        .then((res) => {
-          showToast('File moved back to primary box.', 'success');
-          if (res.pool) {
-            state.pool = res.pool;
-            if (poolController) poolController.load({ refresh: false });
-          }
-          if (res.cache) applyCacheStats(res.cache);
-          fetchJobsSnapshot();
-        })
-        .catch((err) => showToast(err?.message || 'Pull failed', 'error'))
-        .finally(() => {
-          poolPullBtn.disabled = false;
-          poolPullBtn.textContent = 'Bring Local';
         });
       return;
     }

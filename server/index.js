@@ -358,7 +358,7 @@ export function createApp({
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' https: data:; media-src 'self' blob: data:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+      "default-src 'self'; img-src 'self' https: data:; media-src 'self' https://*.mustard.loc.cc blob: data:; worker-src 'self' blob:; child-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
     );
     res.setHeader(
       'Permissions-Policy',
@@ -622,14 +622,14 @@ export function createApp({
         res.status(400).json({ error: 'Invalid job ID' });
         return;
       }
-      const record = cache.getEntry(id)?.offload || null;
-      const storageNode = cache.getEntry(id)?.storageNode || null;
+      const cacheEntry = cache.getEntry(id);
+      const record = cacheEntry?.offload || null;
       leecher.removeJob(id);
       if (record?.releaseTag) {
         await offload.deleteRemoteRelease(record);
       }
-      if (storageNode?.nodeId) {
-        await pool.deleteRemoteFile(storageNode, id);
+      if (cacheEntry?.storageNode?.nodeId || cacheEntry?.storageParts?.length) {
+        await pool.deleteEntryFromPool(cacheEntry, id);
       }
       res.json({
         ok: true,
@@ -663,14 +663,14 @@ export function createApp({
         res.status(400).json({ error: 'Invalid cache ID' });
         return;
       }
-      const record = cache.getEntry(id)?.offload || null;
-      const storageNode = cache.getEntry(id)?.storageNode || null;
+      const cacheEntry = cache.getEntry(id);
+      const record = cacheEntry?.offload || null;
       leecher.removeJob(id);
       if (record?.releaseTag) {
         await offload.deleteRemoteRelease(record);
       }
-      if (storageNode?.nodeId) {
-        await pool.deleteRemoteFile(storageNode, id);
+      if (cacheEntry?.storageNode?.nodeId || cacheEntry?.storageParts?.length) {
+        await pool.deleteEntryFromPool(cacheEntry, id);
       }
       res.json({
         ok: true,
@@ -810,7 +810,8 @@ export function createApp({
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       const nodeId = typeof body.nodeId === 'string' && body.nodeId.trim() ? body.nodeId.trim() : null;
-      const result = await pool.moveEntryToNode(id, nodeId);
+      const nodeIds = Array.isArray(body.nodeIds) ? body.nodeIds : null;
+      const result = await pool.moveEntryToNode(id, nodeId, { targetNodeIds: nodeIds });
       res.json({ ...result, pool: pool.getStatus(), cache: cache.getStats({ includeEntries: true }) });
     } catch (err) {
       sendOffloadError(res, next, err);
@@ -840,8 +841,9 @@ export function createApp({
   app.post('/api/pool/settings', purgeOriginGuard, (req, res, next) => {
     try {
       const body = req.body && typeof req.body === 'object' ? req.body : {};
-      const status = body.autoPool !== undefined ? pool.setAutoPool(Boolean(body.autoPool)) : pool.getStatus();
-      res.json({ ok: true, pool: status });
+      if (body.autoPool !== undefined) pool.setAutoPool(Boolean(body.autoPool));
+      if (Array.isArray(body.preferredNodeIds)) pool.setPreferredNodes(body.preferredNodeIds);
+      res.json({ ok: true, pool: pool.getStatus() });
     } catch (err) {
       sendOffloadError(res, next, err);
     }

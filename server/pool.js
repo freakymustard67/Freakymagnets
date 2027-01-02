@@ -7,8 +7,10 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import crypto from 'node:crypto';
+import { PassThrough } from 'node:stream';
 import { GiB } from './config.js';
 import { isValidJobId, safeFilename } from './torrent-parser.js';
+import { DEFAULT_SIGNED_TTL_SECONDS, signPoolDownload } from './storage-node.js';
 
 export const LOCAL_NODE_ID = 'local';
 export const DEFAULT_NODE_QUOTA_GB = 25;
@@ -177,6 +179,103 @@ function uploadChunkToNode({ urlString, secret, filePath, start, end }) {
   });
 }
 
+async function uploadBufferChunkToNode({ urlString, secret, buffer }) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlString);
+    const transport = url.protocol === 'https:' ? https : http;
+    const headers = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(buffer.length),
+      ...(secret ? { Authorization: `Bearer ${secret}` } : {}),
+    };
+    const req = transport.request(url, { method: 'PUT', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          // ignore
+        }
+        if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) {
+          resolve({ status: res.statusCode, json });
+        } else {
+          const msg = json?.error || `Peer chunk upload failed (HTTP ${res.statusCode})`;
+          const err = httpError(res.statusCode === 507 ? 507 : 502, msg, json?.code || 'POOL_UPLOAD_FAILED');
+          err.retryable = res.statusCode === 502 || res.statusCode === 503 || res.statusCode === 504 || res.statusCode === 429;
+          reject(err);
+        }
+      });
+    });
+    req.setTimeout(120_000, () => {
+      const err = new Error('Peer chunk upload timed out');
+      err.retryable = true;
+      req.destroy(err);
+    });
+    req.on('error', (err) => {
+      const wrapped = httpError(502, `Peer upload error: ${err.message}`, 'POOL_UPLOAD_ERROR');
+      wrapped.retryable = true;
+      reject(wrapped);
+    });
+    req.end(buffer);
+  });
+}
+
+async function uploadSliceChunkedToNode({
+  baseUrl,
+  id,
+  filename,
+  secret,
+  filePath,
+  sliceStart,
+  sliceEnd,
+  chunkBytes = POOL_UPLOAD_CHUNK_BYTES,
+  onProgress = null,
+}) {
+  const sliceSize = sliceEnd - sliceStart + 1;
+  const encodedId = encodeURIComponent(id);
+  const encodedName = encodeURIComponent(filename);
+  const effChunk = Math.max(1024, Math.floor(chunkBytes));
+  let relOffset = 0;
+
+  while (relOffset < sliceSize) {
+    const absStart = sliceStart + relOffset;
+    const absEnd = Math.min(sliceEnd, absStart + effChunk - 1);
+    const chunkUrl = `${baseUrl}/node/files/${encodedId}/${encodedName}/chunks/${relOffset}`;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= CHUNK_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        await uploadChunkToNode({ urlString: chunkUrl, secret, filePath, start: absStart, end: absEnd });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!err.retryable || attempt >= CHUNK_RETRY_ATTEMPTS) break;
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
+    if (lastErr) throw lastErr;
+    relOffset += (absEnd - absStart + 1);
+    if (typeof onProgress === 'function') {
+      onProgress(relOffset, sliceSize);
+    }
+  }
+
+  const commitUrl = `${baseUrl}/node/files/${encodedId}/${encodedName}/commit`;
+  const resp = await requestJson(commitUrl, {
+    method: 'POST',
+    secret,
+    body: { sizeBytes: sliceSize },
+    timeoutMs: 30_000,
+  });
+  if (resp.status < 200 || resp.status >= 300) {
+    throw httpError(502, resp.json?.error || `Peer commit failed (HTTP ${resp.status})`, 'POOL_COMMIT_FAILED');
+  }
+  return { status: resp.status, json: resp.json };
+}
+
 async function uploadFileChunkedToNode({
   baseUrl,
   id,
@@ -333,6 +432,7 @@ export class PoolManager {
     this.localQuotaBytes = null;
     this.localEnabled = true;
     this.autoPool = true;
+    this.preferredNodeIds = [];
     this.probeCache = new Map();
     this.movingIds = new Set();
     this.transferProgress = new Map();
@@ -366,6 +466,11 @@ export class PoolManager {
       }
       if (typeof raw?.autoPool === 'boolean') {
         this.autoPool = raw.autoPool;
+      }
+      if (Array.isArray(raw?.preferredNodeIds)) {
+        this.preferredNodeIds = raw.preferredNodeIds
+          .map((x) => sanitizeNodeId(x))
+          .filter((x) => x && x !== LOCAL_NODE_ID);
       }
       if (Number.isFinite(raw?.localQuotaBytes) && raw.localQuotaBytes >= 0) {
         this.localQuotaBytes = Math.floor(raw.localQuotaBytes);
@@ -411,6 +516,7 @@ export class PoolManager {
       localEnabled: this.localEnabled,
       localQuotaBytes: this.localQuotaBytes,
       autoPool: this.autoPool,
+      preferredNodeIds: this.preferredNodeIds,
       nodes: this.nodes.map((node) => ({
         id: node.id,
         label: node.label,
@@ -502,6 +608,11 @@ export class PoolManager {
       if (entry.storageNode?.nodeId === nodeId) {
         total += Math.max(0, Math.floor(Number(entry.storageNode.sizeBytes) || 0));
       }
+      if (Array.isArray(entry.storageParts)) {
+        for (const p of entry.storageParts) {
+          if (p.nodeId === nodeId) total += Math.max(0, Math.floor(Number(p.sizeBytes) || 0));
+        }
+      }
     }
     return total;
   }
@@ -509,7 +620,11 @@ export class PoolManager {
   _trackedFileCountOnNode(nodeId) {
     let count = 0;
     for (const entry of this.cache.listEntries()) {
-      if (entry.storageNode?.nodeId === nodeId) count += 1;
+      if (entry.storageNode?.nodeId === nodeId) {
+        count += 1;
+      } else if (Array.isArray(entry.storageParts) && entry.storageParts.some((p) => p.nodeId === nodeId)) {
+        count += 1;
+      }
     }
     return count;
   }
@@ -612,6 +727,7 @@ export class PoolManager {
       peerCount,
       nodeCount: allNodes.length,
       autoPool: this.autoPool,
+      preferredNodeIds: this.preferredNodeIds,
       maintenancePaused: this.movingIds.size > 0 || this.pendingCleanupIds.size > 0,
       movingIds: [...this.movingIds],
       queuedIds: [...this.autoQueue],
@@ -644,6 +760,62 @@ export class PoolManager {
     this.autoPool = Boolean(enabled);
     this._saveConfig();
     return this.getStatus();
+  }
+
+  setPreferredNodes(nodeIds = []) {
+    this.preferredNodeIds = Array.isArray(nodeIds)
+      ? [...new Set(nodeIds.map((x) => sanitizeNodeId(x)).filter((x) => x && x !== LOCAL_NODE_ID && this.nodes.some((n) => n.id === x)))]
+      : [];
+    this._saveConfig();
+    return this.getStatus();
+  }
+
+  _getCandidatePeers(requestedNodeIds = null) {
+    const filterIds = Array.isArray(requestedNodeIds) && requestedNodeIds.length > 0
+      ? new Set(requestedNodeIds.map((x) => sanitizeNodeId(x)))
+      : (this.preferredNodeIds.length > 0 ? new Set(this.preferredNodeIds) : null);
+    const list = [];
+    for (const node of this.nodes) {
+      if (!node.enabled) continue;
+      if (filterIds && !filterIds.has(node.id)) continue;
+      const snap = this._peerNodeSnapshot(node);
+      if (!snap.online) continue;
+      const diskAvail = snap.totalDiskBytes > 0
+        ? Math.max(0, snap.freeDiskBytes - LOCAL_SAFETY_HEADROOM_BYTES)
+        : snap.freeQuotaBytes;
+      const allocAvail = Math.min(snap.freeQuotaBytes, diskAvail);
+      if (allocAvail <= 0) continue;
+      list.push({ node, snap, availBytes: allocAvail });
+    }
+    list.sort((a, b) => b.availBytes - a.availBytes);
+    return list;
+  }
+
+  planSplitAcrossPeers(sizeBytes, requestedNodeIds = null) {
+    const total = Math.max(0, Math.floor(Number(sizeBytes) || 0));
+    const candidates = this._getCandidatePeers(requestedNodeIds);
+    // 1. Prefer a single box if it fits the entire file (enables 1-hop 302 redirect!)
+    const single = candidates.find((c) => c.availBytes >= total);
+    if (single) return [{ node: single.node, start: 0, end: total - 1, sizeBytes: total }];
+    // 2. Otherwise split across multiple selected/online boxes (e.g. 100 GB across 4×25 GB!)
+    let remaining = total;
+    let cursor = 0;
+    const plan = [];
+    for (const cand of candidates) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, cand.availBytes);
+      if (take <= 0) continue;
+      plan.push({
+        node: cand.node,
+        start: cursor,
+        end: cursor + take - 1,
+        sizeBytes: take,
+      });
+      cursor += take;
+      remaining -= take;
+    }
+    if (remaining > 0) return null;
+    return plan;
   }
 
   hasEnabledPeers() {
@@ -895,7 +1067,7 @@ export class PoolManager {
     return candidates[0]?.node || null;
   }
 
-  async moveEntryToNode(id, targetNodeId = null) {
+  async moveEntryToNode(id, targetNodeId = null, { targetNodeIds = null } = {}) {
     if (!isValidJobId(id)) throw httpError(400, 'Invalid job ID');
     if (this.movingIds.has(id)) throw httpError(409, 'This file is already being moved');
 
@@ -905,8 +1077,8 @@ export class PoolManager {
     if (entry.offload?.state === 'offloaded' || entry.offload?.state === 'uploading' || entry.offload?.state === 'restoring') {
       throw httpError(409, 'Cannot move a file that is on or transferring to GitHub');
     }
-    if (entry.storageNode?.nodeId) {
-      throw httpError(409, `File is already stored on "${entry.storageNode.label}"`);
+    if (entry.storageNode?.nodeId || (Array.isArray(entry.storageParts) && entry.storageParts.length > 0)) {
+      throw httpError(409, `File is already stored in the pool`);
     }
 
     const filePath = this.cache.resolveEntryFile(entry);
@@ -917,93 +1089,142 @@ export class PoolManager {
     const sizeBytes = stat.size;
     const filename = safeFilename(entry.filename || path.basename(filePath));
 
-    await this.probeAll({ force: false });
+    await this.probeAll({ force: true });
 
-    let target;
-    if (targetNodeId) {
-      const norm = sanitizeNodeId(targetNodeId);
-      if (norm === LOCAL_NODE_ID) {
-        throw httpError(400, 'File is already stored on the primary box');
-      }
-      target = this.getNode(norm);
-      if (!target) throw httpError(404, `Pool node "${targetNodeId}" not found`);
-      if (!target.enabled) throw httpError(409, `Pool node "${target.label}" is disabled`);
-      const snap = await this.probeNode(target.id, { force: true });
-      if (!snap.online) throw httpError(502, `Pool node "${target.label}" is offline`);
-      if (snap.freeQuotaBytes < sizeBytes) {
-        throw httpError(507, `Pool node "${target.label}" does not have enough allocated quota`, 'NODE_QUOTA_EXCEEDED');
-      }
-    } else {
-      await this.probeAll({ force: true });
-      target = this.selectBestPeerForSize(sizeBytes);
-      if (!target) {
-        throw httpError(
-          507,
-          'No online pool box has enough free quota to fit this file. Increase a box quota in the Storage Pool panel.',
-          'POOL_NO_SPACE',
-        );
-      }
+    const requestedIds = Array.isArray(targetNodeIds) && targetNodeIds.length > 0
+      ? targetNodeIds
+      : (targetNodeId ? [targetNodeId] : null);
+
+    const plan = this.planSplitAcrossPeers(sizeBytes, requestedIds);
+    if (!plan) {
+      throw httpError(
+        507,
+        `Not enough free quota across selected online boxes (${Math.ceil(sizeBytes / GiB)} GB needed). Enable or increase box quotas in Storage Pool.`,
+        'POOL_NO_SPACE',
+      );
     }
 
+    const isSplit = plan.length > 1;
+    const primaryTarget = plan[0].node;
     this.movingIds.add(id);
     this.transferProgress.set(id, {
-      nodeId: target.id,
-      label: target.label,
+      nodeId: isSplit ? 'split' : primaryTarget.id,
+      label: isSplit ? `${plan.length} boxes` : primaryTarget.label,
       uploadedBytes: 0,
       totalBytes: sizeBytes,
       progress: 0,
     });
+
+    const touchedNodes = [];
     try {
-      const result = await uploadFileChunkedToNode({
-        baseUrl: target.url,
-        id,
-        filename,
-        secret: target.secret,
-        filePath,
-        sizeBytes,
-        chunkBytes: this.chunkBytes,
-        onProgress: (uploadedBytes, totalBytes) => {
-          this.transferProgress.set(id, {
-            nodeId: target.id,
-            label: target.label,
-            uploadedBytes,
-            totalBytes,
-            progress: totalBytes > 0 ? Number((uploadedBytes / totalBytes).toFixed(4)) : 1,
-          });
-        },
-      });
-      if (Number(result.json?.sizeBytes) !== sizeBytes) {
-        throw httpError(502, 'Byte count mismatch after peer upload');
+      if (!isSplit) {
+        const result = await uploadFileChunkedToNode({
+          baseUrl: primaryTarget.url,
+          id,
+          filename,
+          secret: primaryTarget.secret,
+          filePath,
+          sizeBytes,
+          chunkBytes: this.chunkBytes,
+          onProgress: (uploadedBytes, totalBytes) => {
+            this.transferProgress.set(id, {
+              nodeId: primaryTarget.id,
+              label: primaryTarget.label,
+              uploadedBytes,
+              totalBytes,
+              progress: totalBytes > 0 ? Number((uploadedBytes / totalBytes).toFixed(4)) : 1,
+            });
+          },
+        });
+        if (Number(result.json?.sizeBytes) !== sizeBytes) {
+          throw httpError(502, 'Byte count mismatch after peer upload');
+        }
+        const storageNode = {
+          nodeId: primaryTarget.id,
+          label: primaryTarget.label,
+          filename,
+          sizeBytes,
+          movedAt: Date.now(),
+        };
+        this.cache.upsertEntry({ id, filename, sizeBytes: 0, storageNode, storageParts: null });
+        this.cache.saveSync();
+        if (this.leecher?._hasActiveStreams?.(id)) {
+          this._scheduleDeferredCleanup(id);
+        } else {
+          const entryDir = this.cache.resolveEntryDir(id);
+          if (entryDir && fs.existsSync(entryDir)) fs.rmSync(entryDir, { recursive: true, force: true });
+          this.cache.refreshUsedBytes();
+          this.cache.saveSync();
+        }
+        await this.probeNode(primaryTarget.id, { force: true });
+        return { ok: true, id, storageNode, storageParts: null };
       }
 
-      const storageNode = {
-        nodeId: target.id,
-        label: target.label,
-        filename,
-        sizeBytes,
-        movedAt: Date.now(),
-      };
-      this.cache.upsertEntry({
-        id,
-        filename,
-        sizeBytes: 0,
-        storageNode,
-      });
-      this.cache.saveSync();
+      // Multi-box split upload (e.g. 100 GB across 4×25 GB boxes!)
+      const storageParts = [];
+      let completedBefore = 0;
+      for (let i = 0; i < plan.length; i += 1) {
+        const slice = plan[i];
+        const partName = `part-${String(i).padStart(4, '0')}.bin`;
+        touchedNodes.push(slice.node);
+        const result = await uploadSliceChunkedToNode({
+          baseUrl: slice.node.url,
+          id,
+          filename: partName,
+          secret: slice.node.secret,
+          filePath,
+          sliceStart: slice.start,
+          sliceEnd: slice.end,
+          chunkBytes: this.chunkBytes,
+          onProgress: (partUploaded) => {
+            const totalUploaded = completedBefore + partUploaded;
+            this.transferProgress.set(id, {
+              nodeId: 'split',
+              label: `${i + 1}/${plan.length}: ${slice.node.label}`,
+              uploadedBytes: totalUploaded,
+              totalBytes: sizeBytes,
+              progress: sizeBytes > 0 ? Number((totalUploaded / sizeBytes).toFixed(4)) : 1,
+            });
+          },
+        });
+        if (Number(result.json?.sizeBytes) !== slice.sizeBytes) {
+          throw httpError(502, `Byte count mismatch on part ${i} (${slice.node.label})`);
+        }
+        completedBefore += slice.sizeBytes;
+        storageParts.push({
+          index: i,
+          nodeId: slice.node.id,
+          label: slice.node.label,
+          filename: partName,
+          start: slice.start,
+          end: slice.end,
+          sizeBytes: slice.sizeBytes,
+        });
+      }
 
-      // Defer deleting local file if active streams are currently reading it!
+      this.cache.upsertEntry({ id, filename, sizeBytes: 0, storageNode: null, storageParts });
+      this.cache.saveSync();
       if (this.leecher?._hasActiveStreams?.(id)) {
         this._scheduleDeferredCleanup(id);
       } else {
         const entryDir = this.cache.resolveEntryDir(id);
-        if (entryDir && fs.existsSync(entryDir)) {
-          fs.rmSync(entryDir, { recursive: true, force: true });
-        }
+        if (entryDir && fs.existsSync(entryDir)) fs.rmSync(entryDir, { recursive: true, force: true });
         this.cache.refreshUsedBytes();
         this.cache.saveSync();
       }
-      await this.probeNode(target.id, { force: true });
-      return { ok: true, id, storageNode };
+      await Promise.allSettled(touchedNodes.map((n) => this.probeNode(n.id, { force: true })));
+      return { ok: true, id, storageNode: null, storageParts };
+    } catch (err) {
+      if (touchedNodes.length > 0) {
+        await Promise.allSettled(touchedNodes.map((n) =>
+          requestJson(`${n.url}/node/files/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            secret: n.secret,
+            timeoutMs: PROBE_TIMEOUT_MS,
+          }).catch(() => {})
+        ));
+      }
+      throw err;
     } finally {
       this.movingIds.delete(id);
       this.transferProgress.delete(id);
@@ -1056,6 +1277,251 @@ export class PoolManager {
       throw err;
     } finally {
       this.movingIds.delete(id);
+    }
+  }
+
+  async deleteEntryFromPool(entry, id) {
+    const ids = new Set();
+    if (entry?.storageNode?.nodeId) ids.add(entry.storageNode.nodeId);
+    if (Array.isArray(entry?.storageParts)) {
+      for (const part of entry.storageParts) {
+        if (part?.nodeId) ids.add(part.nodeId);
+      }
+    }
+    if (ids.size === 0 || !isValidJobId(id)) return false;
+    await Promise.allSettled([...ids].map(async (nodeId) => {
+      const node = this.getNode(nodeId);
+      if (!node) return;
+      await requestJson(`${node.url}/node/files/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        secret: node.secret,
+        timeoutMs: PROBE_TIMEOUT_MS,
+      }).catch(() => {});
+      await this.probeNode(node.id, { force: true });
+    }));
+    return true;
+  }
+
+  buildDirectRedirectUrl(storageNode, id, { download = false, ttlSeconds = DEFAULT_SIGNED_TTL_SECONDS } = {}) {
+    const node = this.getNode(storageNode?.nodeId);
+    if (!node || !node.secret) return null;
+    const filename = safeFilename(storageNode.filename || `${id}.mkv`);
+    const exp = Math.floor(Date.now() / 1000) + Math.max(60, Math.floor(ttlSeconds));
+    const sig = signPoolDownload(node.secret, { id, filename, exp });
+    const params = new URLSearchParams({ exp: String(exp), sig });
+    if (download) params.set('download', '1');
+    return `${node.url}/dl/${encodeURIComponent(id)}/${encodeURIComponent(filename)}?${params.toString()}`;
+  }
+
+  openSplitRangeStream(parts, id, { start = 0, end = null } = {}) {
+    const sorted = [...parts].sort((a, b) => a.start - b.start);
+    const totalSize = sorted.reduce((acc, p) => acc + p.sizeBytes, 0);
+    const rangeStart = Math.max(0, Math.floor(start));
+    const rangeEnd = end !== null ? Math.min(totalSize - 1, Math.floor(end)) : (totalSize - 1);
+    const out = new PassThrough();
+    let aborted = false;
+    let activeAbort = null;
+
+    out.abort = () => {
+      aborted = true;
+      if (typeof activeAbort === 'function') activeAbort();
+      if (!out.destroyed) out.destroy();
+    };
+
+    (async () => {
+      try {
+        for (const part of sorted) {
+          if (aborted) break;
+          if (part.end < rangeStart || part.start > rangeEnd) continue;
+          const localStart = Math.max(0, rangeStart - part.start);
+          const localEnd = Math.min(part.sizeBytes - 1, rangeEnd - part.start);
+          const remote = await this.openRemoteStream(
+            { nodeId: part.nodeId, label: part.label, filename: part.filename },
+            id,
+            { method: 'GET', range: `bytes=${localStart}-${localEnd}` },
+          );
+          activeAbort = remote.abort;
+          if (remote.status < 200 || remote.status >= 300) {
+            remote.stream.resume();
+            throw httpError(502, `Pool box "${part.label}" returned HTTP ${remote.status}`);
+          }
+          await new Promise((resolve, reject) => {
+            remote.stream.on('data', (chunk) => {
+              if (aborted) {
+                remote.abort();
+                resolve();
+                return;
+              }
+              if (!out.write(chunk)) {
+                remote.stream.pause();
+                out.once('drain', () => remote.stream.resume());
+              }
+            });
+            remote.stream.on('end', resolve);
+            remote.stream.on('error', reject);
+          });
+          activeAbort = null;
+        }
+        if (!aborted) out.end();
+      } catch (err) {
+        if (!aborted && !out.destroyed) out.destroy(err);
+      }
+    })();
+
+    return { totalSize, stream: out };
+  }
+
+  /**
+   * Stream a direct HTTP URL straight into the pool box(es) in 64 MiB chunks
+   * without touching primary box disk. Automatically splits across multiple
+   * selected/enabled boxes if the file exceeds one box's quota!
+   */
+  async streamUrlDirectToPool({ id, url, filename, targetNodeIds = null, onProgress = null, signal = null }) {
+    const safeName = safeFilename(filename || `${id}.mkv`);
+    await this.probeAll({ force: true });
+    const candidates = this._getCandidatePeers(targetNodeIds);
+    if (candidates.length === 0) {
+      throw httpError(507, 'No online pool box available for direct download.', 'POOL_NO_SPACE');
+    }
+
+    const resp = await fetch(url, { signal, redirect: 'follow' });
+    if (!resp.ok || !resp.body) {
+      throw httpError(502, `Upstream returned HTTP ${resp.status}`);
+    }
+    const totalExpected = Number(resp.headers.get('content-length')) || 0;
+    const effChunk = Math.max(1024, Math.floor(this.chunkBytes));
+
+    let candIdx = 0;
+    let curPartBytes = 0;
+    let curPartIdx = 0;
+    let totalWritten = 0;
+    let curPartName = safeName; // single file unless split occurs
+    let isMulti = false;
+    const parts = [];
+    const touchedNodes = [];
+
+    const ensureTarget = () => {
+      while (candIdx < candidates.length && curPartBytes >= candidates[candIdx].availBytes) {
+        candIdx += 1;
+        curPartBytes = 0;
+      }
+      if (candIdx >= candidates.length) {
+        throw httpError(507, 'Pool ran out of free quota across selected boxes during download.', 'POOL_NO_SPACE');
+      }
+      return candidates[candIdx];
+    };
+
+    const commitCurrentPart = async (node, partFile, startAbs, size) => {
+      const commitUrl = `${node.url}/node/files/${encodeURIComponent(id)}/${encodeURIComponent(partFile)}/commit`;
+      const cr = await requestJson(commitUrl, { method: 'POST', secret: node.secret, body: { sizeBytes: size }, timeoutMs: 30_000 });
+      if (cr.status < 200 || cr.status >= 300) {
+        throw httpError(502, cr.json?.error || `Peer commit failed (${cr.status})`);
+      }
+      parts.push({
+        index: curPartIdx,
+        nodeId: node.id,
+        label: node.label,
+        filename: partFile,
+        start: startAbs,
+        end: startAbs + size - 1,
+        sizeBytes: size,
+      });
+      curPartIdx += 1;
+    };
+
+    // Determine upfront if we know it requires splitting
+    if (totalExpected > candidates[0].availBytes) {
+      isMulti = true;
+      curPartName = `part-${String(0).padStart(4, '0')}.bin`;
+    }
+
+    let partStartAbs = 0;
+    let pending = [];
+    let pendingLen = 0;
+
+    const flushChunk = async (buf) => {
+      let target = ensureTarget();
+      if (!touchedNodes.includes(target.node)) touchedNodes.push(target.node);
+      const room = target.availBytes - curPartBytes;
+      if (buf.length > room && room > 0) {
+        // Fill current box up to quota, commit, switch to next box!
+        const head = buf.subarray(0, room);
+        const tail = buf.subarray(room);
+        isMulti = true;
+        await uploadBufferChunkToNode({
+          urlString: `${target.node.url}/node/files/${encodeURIComponent(id)}/${encodeURIComponent(curPartName)}/chunks/${curPartBytes}`,
+          secret: target.node.secret,
+          buffer: head,
+        });
+        curPartBytes += head.length;
+        totalWritten += head.length;
+        await commitCurrentPart(target.node, curPartName, partStartAbs, curPartBytes);
+        partStartAbs = totalWritten;
+        candIdx += 1;
+        curPartBytes = 0;
+        curPartName = `part-${String(curPartIdx).padStart(4, '0')}.bin`;
+        await flushChunk(tail);
+        return;
+      }
+      await uploadBufferChunkToNode({
+        urlString: `${target.node.url}/node/files/${encodeURIComponent(id)}/${encodeURIComponent(curPartName)}/chunks/${curPartBytes}`,
+        secret: target.node.secret,
+        buffer: buf,
+      });
+      curPartBytes += buf.length;
+      totalWritten += buf.length;
+      if (typeof onProgress === 'function') onProgress(totalWritten, totalExpected);
+    };
+
+    try {
+      const reader = resp.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        pending.push(chunk);
+        pendingLen += chunk.length;
+        while (pendingLen >= effChunk) {
+          const combined = Buffer.concat(pending, pendingLen);
+          await flushChunk(combined.subarray(0, effChunk));
+          const rem = combined.subarray(effChunk);
+          pending = rem.length > 0 ? [rem] : [];
+          pendingLen = rem.length;
+        }
+      }
+      if (pendingLen > 0) {
+        await flushChunk(Buffer.concat(pending, pendingLen));
+      }
+      if (curPartBytes > 0) {
+        const target = ensureTarget();
+        await commitCurrentPart(target.node, curPartName, partStartAbs, curPartBytes);
+      }
+
+      await Promise.allSettled(touchedNodes.map((n) => this.probeNode(n.id, { force: true })));
+      if (!isMulti && parts.length === 1) {
+        const p = parts[0];
+        return {
+          totalBytes: totalWritten,
+          filename: safeName,
+          storageNode: { nodeId: p.nodeId, label: p.label, filename: p.filename, sizeBytes: totalWritten, movedAt: Date.now() },
+          storageParts: null,
+        };
+      }
+      return {
+        totalBytes: totalWritten,
+        filename: safeName,
+        storageNode: null,
+        storageParts: parts,
+      };
+    } catch (err) {
+      await Promise.allSettled(touchedNodes.map((n) =>
+        requestJson(`${n.url}/node/files/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+          secret: n.secret,
+          timeoutMs: PROBE_TIMEOUT_MS,
+        }).catch(() => {})
+      ));
+      throw err;
     }
   }
 

@@ -39,7 +39,32 @@ export function sanitizeOffloadRecord(value) {
 }
 
 export function isPoolLocked(entry) {
-  return Boolean(entry?.storageNode?.nodeId);
+  return Boolean(entry?.storageNode?.nodeId || (Array.isArray(entry?.storageParts) && entry.storageParts.length > 0));
+}
+
+function sanitizeStorageParts(value) {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const parts = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const nodeId = typeof item.nodeId === 'string' ? item.nodeId.trim().toLowerCase() : '';
+    const filename = typeof item.filename === 'string' ? item.filename : '';
+    const start = Number(item.start);
+    const end = Number(item.end);
+    const sizeBytes = Number(item.sizeBytes);
+    if (!nodeId || nodeId === 'local' || !filename) continue;
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) continue;
+    parts.push({
+      index: Number.isInteger(item.index) ? item.index : parts.length,
+      nodeId,
+      label: typeof item.label === 'string' && item.label.trim() ? item.label.trim().slice(0, 64) : nodeId,
+      filename,
+      start: Number.isFinite(start) && start >= 0 ? Math.floor(start) : 0,
+      end: Number.isFinite(end) && end >= 0 ? Math.floor(end) : Math.max(0, Math.floor(sizeBytes) - 1),
+      sizeBytes: Math.floor(sizeBytes),
+    });
+  }
+  return parts.length > 0 ? parts.sort((a, b) => a.start - b.start) : null;
 }
 
 /**
@@ -214,6 +239,7 @@ export class DiskCacheManager {
         lastAccessedAt: now,
         offload: null,
         storageNode: null,
+        storageParts: null,
       });
     }
     if (this.entries.size > 0) {
@@ -290,6 +316,7 @@ export class DiskCacheManager {
         lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
         offload: sanitizeOffloadRecord(item.offload),
         storageNode: sanitizeStorageNode(item.storageNode),
+        storageParts: sanitizeStorageParts(item.storageParts),
       });
     }
     return { corrupted: false };
@@ -448,6 +475,9 @@ export class DiskCacheManager {
       storageNode: data.storageNode !== undefined
         ? sanitizeStorageNode(data.storageNode)
         : (existing?.storageNode ?? null),
+      storageParts: data.storageParts !== undefined
+        ? sanitizeStorageParts(data.storageParts)
+        : (existing?.storageParts ?? null),
     };
 
     this.entries.set(entry.id, entry);
@@ -528,6 +558,7 @@ export class DiskCacheManager {
         ...entry,
         offload: entry.offload ? sanitizeOffloadRecord(entry.offload) : null,
         storageNode: entry.storageNode ? sanitizeStorageNode(entry.storageNode) : null,
+        storageParts: entry.storageParts ? sanitizeStorageParts(entry.storageParts) : null,
       }));
     }
     return stats;

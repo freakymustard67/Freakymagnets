@@ -32,6 +32,31 @@ function timingSafeEqualStr(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+export const DEFAULT_SIGNED_TTL_SECONDS = 365 * 24 * 3600; // 365 days max TTL
+
+export function signPoolDownload(secret, { id, filename, exp }) {
+  return crypto
+    .createHmac('sha256', String(secret || ''))
+    .update(`${id}|${filename}|${exp}`)
+    .digest('base64url');
+}
+
+export function verifyPoolDownload(secret, { id, filename, exp, sig }) {
+  if (!secret || !sig) return false;
+  const expNum = Number(exp);
+  if (!Number.isFinite(expNum) || expNum <= Math.floor(Date.now() / 1000)) return false;
+  const expected = signPoolDownload(secret, { id, filename, exp: Math.floor(expNum) });
+  return timingSafeEqualStr(String(sig), expected);
+}
+
+function buildContentDisposition(filename, download = false) {
+  const safe = safeFilename(filename);
+  const ascii = safe.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(safe);
+  const type = download ? 'attachment' : 'inline';
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
 function isValidJobId(id) {
   return typeof id === 'string' && JOB_ID_RE.test(id);
 }
@@ -305,6 +330,81 @@ export function createStorageNodeServer({
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = reqUrl.pathname;
       const method = String(req.method || 'GET').toUpperCase();
+
+      // Public HMAC-signed 1-hop direct download & Range streaming route
+      // (used by 302 redirects from coordinator — zero coordinator bandwidth/hop!)
+      const dlMatch = /^\/dl\/([^/]+)\/([^/]+)$/.exec(pathname);
+      if (dlMatch && (method === 'GET' || method === 'HEAD')) {
+        let id;
+        let filename;
+        try {
+          id = decodeURIComponent(dlMatch[1]);
+          filename = safeFilename(decodeURIComponent(dlMatch[2]));
+        } catch {
+          sendJson(res, 400, { error: 'Invalid path encoding' });
+          return;
+        }
+        const exp = reqUrl.searchParams.get('exp');
+        const sig = reqUrl.searchParams.get('sig');
+        if (!isValidJobId(id) || !verifyPoolDownload(secret, { id, filename, exp, sig })) {
+          sendJson(res, 403, { error: 'Invalid or expired signed link' });
+          return;
+        }
+        const entryDir = path.resolve(resolvedDir, id);
+        const targetPath = path.resolve(entryDir, filename);
+        if (!isPathInside(resolvedDir, entryDir) || !isPathInside(entryDir, targetPath) || !fs.existsSync(targetPath)) {
+          sendJson(res, 404, { error: 'File not found' });
+          return;
+        }
+        const st = fs.statSync(targetPath);
+        const totalSize = st.size;
+        const parsed = parseByteRange(req.headers.range, totalSize);
+        if (!parsed.ok) {
+          res.writeHead(416, {
+            'Content-Range': `bytes */${totalSize}`,
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.end();
+          return;
+        }
+        const download = reqUrl.searchParams.get('download') === '1' || reqUrl.searchParams.get('download') === 'true';
+        const headers = {
+          'Accept-Ranges': 'bytes',
+          'Content-Type': mimeTypeForFilename(filename),
+          'Content-Disposition': buildContentDisposition(filename, download),
+          'Cache-Control': 'private, max-age=3600',
+          'Access-Control-Allow-Origin': '*',
+          'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges',
+        };
+        if (parsed.range) {
+          res.writeHead(206, {
+            ...headers,
+            'Content-Range': `bytes ${parsed.range.start}-${parsed.range.end}/${totalSize}`,
+            'Content-Length': String(parsed.range.end - parsed.range.start + 1),
+          });
+        } else {
+          res.writeHead(200, {
+            ...headers,
+            'Content-Length': String(totalSize),
+          });
+        }
+        if (method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const rs = parsed.range
+          ? fs.createReadStream(targetPath, { start: parsed.range.start, end: parsed.range.end })
+          : fs.createReadStream(targetPath);
+        req.on('close', () => {
+          if (!rs.destroyed) rs.destroy();
+        });
+        rs.on('error', () => {
+          if (!res.headersSent) sendJson(res, 500, { error: 'Read error' });
+          else res.destroy();
+        });
+        rs.pipe(res);
+        return;
+      }
 
       if (!authOk(req)) {
         sendJson(res, 401, { error: 'Unauthorized' });
