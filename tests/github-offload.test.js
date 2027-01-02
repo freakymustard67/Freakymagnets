@@ -815,14 +815,34 @@ describe('github offload upload and restore', () => {
       assert.equal(ssePayload.jobs[0].offload.state, 'offloaded');
       assert.equal(ssePayload.cache.entries[0].offload.state, 'offloaded');
 
-      // /dl returns 409 OFFLOADED while the file is remote-only.
-      for (const dlPath of [`/dl/${id}`, `/dl/${id}/movie.mkv`, `/dl/${id}/movie.mkv?download=1`]) {
-        const dlRes = await fetch(`${ctx.baseUrl}${dlPath}`);
-        assert.equal(dlRes.status, 409);
-        const dlBody = await dlRes.json();
-        assert.equal(dlBody.error, 'File is stored on GitHub - restore it first');
-        assert.equal(dlBody.code, 'OFFLOADED');
-      }
+      // /dl streams directly from GitHub (HEAD, full GET, Range 206 across chunks, 416) without restoring!
+      const headRes = await fetch(`${ctx.baseUrl}/dl/${id}/movie.mkv`, { method: 'HEAD' });
+      assert.equal(headRes.status, 200);
+      assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+      assert.equal(Number(headRes.headers.get('content-length')), data.length);
+
+      const fullRes = await fetch(`${ctx.baseUrl}/dl/${id}/movie.mkv`);
+      assert.equal(fullRes.status, 200);
+      assert.equal(sha256Hex(Buffer.from(await fullRes.arrayBuffer())), sha256Hex(data));
+
+      const rangeStart = 17;
+      const rangeEnd = Math.min(data.length - 1, 145);
+      const rangeRes = await fetch(`${ctx.baseUrl}/dl/${id}/movie.mkv`, {
+        headers: { Range: `bytes=${rangeStart}-${rangeEnd}` },
+      });
+      assert.equal(rangeRes.status, 206);
+      assert.equal(rangeRes.headers.get('content-range'), `bytes ${rangeStart}-${rangeEnd}/${data.length}`);
+      assert.equal(sha256Hex(Buffer.from(await rangeRes.arrayBuffer())), sha256Hex(data.subarray(rangeStart, rangeEnd + 1)));
+
+      const badRangeRes = await fetch(`${ctx.baseUrl}/dl/${id}/movie.mkv`, {
+        headers: { Range: `bytes=${data.length + 10}-${data.length + 20}` },
+      });
+      assert.equal(badRangeRes.status, 416);
+
+      const dlAttach = await fetch(`${ctx.baseUrl}/dl/${id}/movie.mkv?download=1`);
+      assert.equal(dlAttach.status, 200);
+      assert.match(dlAttach.headers.get('content-disposition') || '', /^attachment;/);
+      assert.equal(sha256Hex(Buffer.from(await dlAttach.arrayBuffer())), sha256Hex(data));
     });
   });
 
@@ -1015,8 +1035,8 @@ describe('github offload cache maintenance, persistence, and deletion', () => {
       assert.equal(jobRes.json.job.offload.releaseTag, releaseTag);
 
       const dlRes = await fetch(`${ctx.baseUrl}/dl/${id}`);
-      assert.equal(dlRes.status, 409);
-      assert.equal((await dlRes.json()).code, 'OFFLOADED');
+      assert.equal(dlRes.status, 200);
+      assert.equal(sha256Hex(Buffer.from(await dlRes.arrayBuffer())), sha256Hex(data));
 
       res = await api(ctx.baseUrl, '/api/github/restore', { method: 'POST', body: { id } });
       assert.equal(res.status, 202);

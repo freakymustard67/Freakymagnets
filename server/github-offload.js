@@ -37,6 +37,9 @@ const UPLOAD_RETRY_DELAY_MS = 3_000;
 const DELETE_TIMEOUT_MS = 10_000;
 const PROGRESS_PERSIST_INTERVAL_MS = 1_000;
 const MAX_REDIRECTS = 5;
+const STREAM_CACHE_TTL_MS = 10 * 60_000;
+const SIGNED_URL_TTL_MS = 3 * 60_000;
+const STREAM_CACHE_MAX_ENTRIES = 50;
 const USER_AGENT = 'freakymagnets-offload';
 const GITHUB_API_VERSION = '2022-11-28';
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -612,6 +615,10 @@ export class OffloadManager {
     this.queue = [];
     this.draining = false;
     this._lastPersistAt = 0;
+    this._streamCache = new Map();
+    if (this.leecher) {
+      this.leecher.offloadManager = this;
+    }
   }
 
   init() {
@@ -1047,6 +1054,9 @@ export class OffloadManager {
   async deleteRemoteRelease(record) {
     const cfg = resolveOffloadConfig(this.config);
     if (!cfg.configured || !record || typeof record.releaseTag !== 'string' || !record.releaseTag) return false;
+    for (const [entryId, ctx] of this._streamCache.entries()) {
+      if (ctx.releaseTag === record.releaseTag) this._streamCache.delete(entryId);
+    }
     try {
       const release = await this._getReleaseByTag(record.releaseTag);
       if (!release || release.id === undefined || release.id === null) return false;
@@ -1515,6 +1525,7 @@ export class OffloadManager {
       });
       this.cache.refreshUsedBytes();
       this.cache.saveSync();
+      this.invalidateStreamCache(id);
       this.leecher?.onEntryRestored?.(id, manifest.sizeBytes);
       this._logInfo(`restored ${id} (${manifest.sizeBytes} bytes) from ${cfg.repo}@${record.releaseTag}`);
     } catch (err) {
@@ -1536,6 +1547,314 @@ export class OffloadManager {
       this._failRestore(id, message);
       this._logWarn(`restore failed for ${id}: ${message}`);
     }
+  }
+
+  /**
+   * True when an offloaded entry can be streamed/downloaded straight from GitHub.
+   */
+  canStreamOffloaded(id) {
+    const cfg = resolveOffloadConfig(this.config);
+    if (!cfg.configured) return false;
+    const entry = this.cache.getEntry(id);
+    return Boolean(entry?.offload?.state === 'offloaded' && entry.offload.releaseTag);
+  }
+
+  /**
+   * Clear any cached stream manifest/signed URLs for an entry (e.g. on delete/restore).
+   */
+  invalidateStreamCache(id) {
+    this._streamCache.delete(id);
+  }
+
+  async _loadStreamContext(id) {
+    const cfg = resolveOffloadConfig(this.config);
+    if (!cfg.configured) {
+      throw new OffloadError(cfg.reason || 'GitHub offload is not configured', { statusCode: 409 });
+    }
+    const entry = this.cache.getEntry(id);
+    const record = entry?.offload;
+    if (!entry || !record || record.state !== 'offloaded' || !record.releaseTag) {
+      throw new OffloadError('File is not stored on GitHub', { statusCode: 404 });
+    }
+
+    const cached = this._streamCache.get(id);
+    if (
+      cached
+      && cached.releaseTag === record.releaseTag
+      && cached.expiresAt > Date.now()
+    ) {
+      return cached;
+    }
+
+    const release = await this._getReleaseByTag(record.releaseTag);
+    const assets = Array.isArray(release.assets) ? release.assets : [];
+    const assetsByName = new Map();
+    for (const asset of assets) {
+      if (asset && typeof asset.name === 'string') assetsByName.set(asset.name, asset);
+    }
+    const manifestAsset = assetsByName.get(MANIFEST_ASSET_NAME);
+    if (!manifestAsset) {
+      throw new OffloadError('Remote release is missing manifest.enc', { statusCode: 502 });
+    }
+    const manifestBuffer = await this._downloadAssetBuffer(manifestAsset, { maxBytes: MANIFEST_MAX_BYTES });
+    const { manifest, key } = decryptManifestBuffer({
+      passphrase: cfg.passphrase,
+      id,
+      buffer: manifestBuffer,
+    });
+
+    const chunks = [];
+    let offset = 0;
+    for (const chunk of manifest.chunks) {
+      const asset = assetsByName.get(chunk.name);
+      if (!asset || asset.id === undefined || asset.id === null) {
+        throw new OffloadError(`Remote release is missing ${chunk.name}`, { statusCode: 502 });
+      }
+      chunks.push({
+        index: chunk.index,
+        name: chunk.name,
+        offset,
+        plaintextBytes: chunk.plaintextBytes,
+        ciphertextBytes: chunk.ciphertextBytes,
+        assetId: asset.id,
+        iv: null,
+      });
+      offset += chunk.plaintextBytes;
+    }
+
+    if (this._streamCache.size >= STREAM_CACHE_MAX_ENTRIES) {
+      const oldestKey = this._streamCache.keys().next().value;
+      if (oldestKey !== undefined) this._streamCache.delete(oldestKey);
+    }
+
+    const ctx = {
+      id,
+      releaseTag: record.releaseTag,
+      manifest,
+      key,
+      chunks,
+      totalSize: manifest.sizeBytes,
+      filename: entry.filename || manifest.filename,
+      signedUrls: new Map(),
+      expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
+    };
+    this._streamCache.set(id, ctx);
+    return ctx;
+  }
+
+  async _resolveAssetUrl(assetId, ctx, { forceRefresh = false } = {}) {
+    const cached = ctx.signedUrls.get(assetId);
+    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+    const cfg = resolveOffloadConfig(this.config);
+    const apiAssetUrl = `${cfg.apiUrl}/repos/${cfg.repo}/releases/assets/${encodeURIComponent(assetId)}`;
+    const { req, res } = await openRequest({
+      method: 'GET',
+      url: apiAssetUrl,
+      headers: this._githubHeaders(cfg, { Accept: 'application/octet-stream' }),
+      body: null,
+      timeoutMs: JSON_TIMEOUT_MS,
+    });
+    const status = res.statusCode || 0;
+    const location = res.headers.location;
+    res.on('error', () => {});
+    res.resume();
+    try { req.destroy(); } catch { /* ignore */ }
+
+    if ([301, 302, 303, 307, 308].includes(status) && location) {
+      const nextUrl = new URL(location, apiAssetUrl);
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        throw new OffloadError('GitHub redirected to an unsupported URL', { statusCode: 502 });
+      }
+      const sameOrigin = nextUrl.origin === new URL(apiAssetUrl).origin;
+      const resolved = {
+        url: nextUrl.toString(),
+        sameOrigin,
+        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+      };
+      ctx.signedUrls.set(assetId, resolved);
+      return resolved;
+    }
+    if (status >= 200 && status < 300) {
+      const resolved = {
+        url: apiAssetUrl,
+        sameOrigin: true,
+        expiresAt: Date.now() + SIGNED_URL_TTL_MS,
+      };
+      ctx.signedUrls.set(assetId, resolved);
+      return resolved;
+    }
+    throw githubHttpError(status, '');
+  }
+
+  async _openAssetRange(chunk, ctx, byteStart, byteEnd, { retry = true } = {}) {
+    const cfg = resolveOffloadConfig(this.config);
+    const resolved = await this._resolveAssetUrl(chunk.assetId, ctx, { forceRefresh: !retry });
+    const headers = {
+      'User-Agent': USER_AGENT,
+      Accept: 'application/octet-stream',
+      Range: `bytes=${byteStart}-${byteEnd}`,
+    };
+    if (resolved.sameOrigin) {
+      headers.Authorization = `Bearer ${cfg.token}`;
+      headers['X-GitHub-Api-Version'] = GITHUB_API_VERSION;
+    }
+    const { req, res } = await openRequest({
+      method: 'GET',
+      url: resolved.url,
+      headers,
+      body: null,
+      timeoutMs: 0,
+      idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
+    });
+    const status = res.statusCode || 0;
+    if (retry && (status === 403 || status === 404)) {
+      res.on('error', () => {});
+      res.resume();
+      try { req.destroy(); } catch { /* ignore */ }
+      return this._openAssetRange(chunk, ctx, byteStart, byteEnd, { retry: false });
+    }
+    if (status !== 200 && status !== 206) {
+      const buf = await readResponseBuffer(res, JSON_RESPONSE_MAX_BYTES).catch(() => Buffer.alloc(0));
+      try { req.destroy(); } catch { /* ignore */ }
+      throw githubHttpError(status, buf.toString('utf8'));
+    }
+    return { req, res, status };
+  }
+
+  async _ensureChunkIv(chunk, ctx) {
+    if (chunk.iv) return chunk.iv;
+    const { req, res, status } = await this._openAssetRange(chunk, ctx, 0, CHUNK_HEADER_BYTES - 1);
+    let headerBuf;
+    try {
+      headerBuf = await readResponseBuffer(res, status === 206 ? CHUNK_HEADER_BYTES : chunk.ciphertextBytes);
+    } finally {
+      try { req.destroy(); } catch { /* ignore */ }
+    }
+    const slice = headerBuf.subarray(0, CHUNK_HEADER_BYTES);
+    if (slice.length < CHUNK_HEADER_BYTES || !slice.subarray(0, CHUNK_MAGIC.length).equals(CHUNK_MAGIC)) {
+      throw new OffloadError(`${chunk.name}: invalid chunk header`);
+    }
+    if (slice.readUInt8(CHUNK_MAGIC.length) !== FORMAT_VERSION) {
+      throw new OffloadError(`${chunk.name}: unsupported chunk version`);
+    }
+    chunk.iv = Buffer.from(slice.subarray(15, 15 + IV_BYTES));
+    return chunk.iv;
+  }
+
+  /**
+   * Prepare a direct, random-access decrypted byte stream over GitHub release
+   * assets using AES-256-CTR (matching the inner keystream of AES-256-GCM).
+   * Only the chunk bytes covering `[start, end]` are fetched from GitHub.
+   */
+  async openOffloadStream(id, { start = 0, end = null } = {}) {
+    const ctx = await this._loadStreamContext(id);
+    const totalSize = ctx.totalSize;
+    const rangeStart = Math.max(0, Math.floor(Number(start) || 0));
+    const rangeEnd = end === null || end === undefined
+      ? totalSize - 1
+      : Math.min(totalSize - 1, Math.floor(Number(end)));
+
+    const createReadable = () => {
+      let aborted = false;
+      let activeReq = null;
+      let activeRes = null;
+
+      const stream = Readable.from((async function* generate(manager) {
+        if (totalSize === 0 || rangeStart > rangeEnd) return;
+        for (const chunk of ctx.chunks) {
+          if (aborted) return;
+          const chunkEnd = chunk.offset + chunk.plaintextBytes - 1;
+          if (chunkEnd < rangeStart) continue;
+          if (chunk.offset > rangeEnd) break;
+
+          const relStart = Math.max(0, rangeStart - chunk.offset);
+          const relEnd = Math.min(chunk.plaintextBytes - 1, rangeEnd - chunk.offset);
+          const iv = await manager._ensureChunkIv(chunk, ctx);
+          if (aborted) return;
+
+          // AES-256-GCM with 12-byte IV uses J0 = IV || 1, payload block k uses counter k + 2.
+          const blockIdx = Math.floor(relStart / 16);
+          const alignedStart = blockIdx * 16;
+          let toSkip = relStart - alignedStart;
+          let remaining = relEnd - relStart + 1;
+
+          const counterBlock = Buffer.alloc(16);
+          iv.copy(counterBlock, 0);
+          counterBlock.writeUInt32BE((blockIdx + 2) >>> 0, 12);
+
+          const cipherStart = CHUNK_HEADER_BYTES + alignedStart;
+          const cipherEnd = CHUNK_HEADER_BYTES + relEnd;
+          const { req, res, status } = await manager._openAssetRange(chunk, ctx, cipherStart, cipherEnd);
+          activeReq = req;
+          activeRes = res;
+
+          // If an upstream ignored Range and returned 200 from byte 0, skip header + alignedStart manually.
+          let rawSkip = status === 200 ? cipherStart : 0;
+          const decipher = crypto.createDecipheriv('aes-256-ctr', ctx.key, counterBlock);
+
+          try {
+            for await (const rawPiece of res) {
+              if (aborted) return;
+              let piece = rawPiece;
+              if (rawSkip > 0) {
+                if (piece.length <= rawSkip) {
+                  rawSkip -= piece.length;
+                  continue;
+                }
+                piece = piece.subarray(rawSkip);
+                rawSkip = 0;
+              }
+              if (piece.length === 0) continue;
+              let plain = decipher.update(piece);
+              if (toSkip > 0) {
+                if (plain.length <= toSkip) {
+                  toSkip -= plain.length;
+                  continue;
+                }
+                plain = plain.subarray(toSkip);
+                toSkip = 0;
+              }
+              if (plain.length > remaining) {
+                plain = plain.subarray(0, remaining);
+              }
+              if (plain.length > 0) {
+                remaining -= plain.length;
+                yield plain;
+              }
+              if (remaining <= 0) break;
+            }
+          } finally {
+            if (activeRes && !activeRes.destroyed) activeRes.destroy();
+            if (activeReq) {
+              try { activeReq.destroy(); } catch { /* ignore */ }
+            }
+            activeReq = null;
+            activeRes = null;
+          }
+        }
+      })(this));
+
+      const origDestroy = stream.destroy.bind(stream);
+      stream.destroy = (err) => {
+        aborted = true;
+        if (activeRes && !activeRes.destroyed) activeRes.destroy();
+        if (activeReq) {
+          try { activeReq.destroy(); } catch { /* ignore */ }
+        }
+        return origDestroy(err);
+      };
+      return stream;
+    };
+
+    return {
+      totalSize,
+      filename: ctx.filename,
+      start: rangeStart,
+      end: rangeEnd,
+      createReadable,
+    };
   }
 }
 

@@ -364,8 +364,12 @@ export class LeecherManager {
       poster: job.poster,
       status: job.status,
       progress: Number((job.progress || 0).toFixed(4)),
-      downloadedBytes: Math.max(0, Math.floor(job.downloadedBytes || 0)),
-      totalBytes: Math.max(0, Math.floor(job.totalBytes || 0)),
+      downloadedBytes: job.offload?.state === 'offloaded' && job.offload.totalBytes > 0
+        ? Math.max(0, Math.floor(job.offload.totalBytes))
+        : Math.max(0, Math.floor(job.downloadedBytes || 0)),
+      totalBytes: job.offload?.state === 'offloaded' && job.offload.totalBytes > 0
+        ? Math.max(0, Math.floor(job.offload.totalBytes))
+        : Math.max(0, Math.floor(job.totalBytes || 0)),
       downloadSpeed: Math.max(0, Math.floor(job.downloadSpeed || 0)),
       uploadSpeed: Math.max(0, Math.floor(job.uploadSpeed || 0)),
       peers: Math.max(0, Math.floor(job.peers || 0)),
@@ -1807,9 +1811,106 @@ export class LeecherManager {
     const diskReady = status === 'ready' && diskPath && fs.existsSync(diskPath);
 
     const offloadState = cacheEntry?.offload?.state;
+    if (!diskReady && offloadState === 'offloaded' && this.offloadManager?.canStreamOffloaded(id)) {
+      const totalSize = Math.max(0, Math.floor(Number(cacheEntry.offload.totalBytes) || 0));
+      let streamInfo;
+      if (req.method === 'HEAD' && totalSize > 0) {
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Disposition', disposition);
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.status(200);
+        res.setHeader('Content-Length', String(totalSize));
+        res.end();
+        return;
+      }
+
+      const preParsed = totalSize > 0 ? parseByteRange(req.headers.range, totalSize) : { ok: true, range: null };
+      if (!preParsed.ok) {
+        res.status(416);
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.end();
+        return;
+      }
+
+      if (req.method !== 'HEAD' && !this._ensureStreamCapacity(res)) return;
+      try {
+        streamInfo = await this.offloadManager.openOffloadStream(id, {
+          start: preParsed.range?.start ?? 0,
+          end: preParsed.range?.end ?? null,
+        });
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(Number.isInteger(err?.statusCode) ? err.statusCode : 502).json({
+            error: err?.message || 'Failed to stream file from GitHub',
+            code: 'OFFLOAD_STREAM_ERROR',
+          });
+        }
+        return;
+      }
+
+      const exactTotal = streamInfo.totalSize;
+      const range = preParsed.range
+        ? preParsed.range
+        : (req.headers.range ? parseByteRange(req.headers.range, exactTotal).range : null);
+
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', disposition);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (range) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${exactTotal}`);
+        res.setHeader('Content-Length', String(range.end - range.start + 1));
+      } else {
+        res.status(200);
+        res.setHeader('Content-Length', String(exactTotal));
+      }
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      this._incrementStream(id);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        if (typeof res.setTimeout === 'function') res.setTimeout(0);
+        this._decrementStream(id);
+      };
+      const stream = streamInfo.createReadable();
+      if (this.streamIdleTimeoutMs > 0 && typeof res.setTimeout === 'function') {
+        res.setTimeout(this.streamIdleTimeoutMs, () => {
+          if (!stream.destroyed) stream.destroy();
+          if (!res.writableEnded) res.destroy();
+          release();
+        });
+      }
+      stream.on('error', (err) => {
+        release();
+        if (!res.headersSent) {
+          res.status(502).json({ error: err?.message || 'GitHub stream error' });
+        } else {
+          res.destroy(err);
+        }
+      });
+      req.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+        release();
+      });
+      res.on('finish', release);
+      res.on('close', release);
+      stream.pipe(res);
+      return;
+    }
+
     if (!diskReady && (offloadState === 'offloaded' || offloadState === 'restoring')) {
       res.status(409).json({
-        error: 'File is stored on GitHub - restore it first',
+        error: offloadState === 'offloaded'
+          ? 'File is stored on GitHub - restore it first'
+          : 'File is currently being restored from GitHub',
         code: 'OFFLOADED',
       });
       return;

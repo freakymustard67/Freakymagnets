@@ -71,10 +71,11 @@ describe('offload helpers: progress and blocking', () => {
     assert.equal(offloadProgressPercent({ state: 'queued', progress: 0 }), 0);
   });
 
-  it('blocks playback while queued, uploading, offloaded, or restoring', () => {
-    for (const state of ['queued', 'uploading', 'offloaded', 'restoring']) {
+  it('blocks playback while queued, uploading, or restoring, but allows streaming when offloaded', () => {
+    for (const state of ['queued', 'uploading', 'restoring']) {
       assert.equal(isOffloadBlocking({ state }), true, state);
     }
+    assert.equal(isOffloadBlocking({ state: 'offloaded' }), false);
     assert.equal(isOffloadBlocking({ state: 'error', error: 'boom' }), false);
     assert.equal(isOffloadBlocking({ state: 'error', releaseTag: 'offload-1-2', error: 'boom' }), false);
     assert.equal(isOffloadBlocking(null), false);
@@ -207,7 +208,7 @@ describe('offload helpers: deriveJobOffloadView', () => {
     assert.equal(view.restoreBusy, false);
     assert.equal(view.restoreDisabled, false);
     assert.equal(view.restoreAriaDisabled, false);
-    assert.equal(view.blocking, true);
+    assert.equal(view.blocking, false);
   });
 
   it('hides the release link when releaseUrl is absent', () => {
@@ -238,7 +239,7 @@ describe('offload helpers: deriveJobOffloadView', () => {
     assert.equal(view.restoreVisible, true);
     assert.equal(view.restoreLabel, 'Restore');
     assert.equal(view.restoreDisabled, false);
-    assert.equal(view.blocking, true);
+    assert.equal(view.blocking, false);
     assert.match(view.liveText, /checksum/);
   });
 

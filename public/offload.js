@@ -8,7 +8,7 @@ export const OFFLOAD_ENV_VARS = [
 
 export const OFFLOAD_STATES = ['queued', 'uploading', 'offloaded', 'restoring', 'error'];
 
-const BLOCKING_STATES = new Set(['queued', 'uploading', 'offloaded', 'restoring']);
+const BLOCKING_STATES = new Set(['queued', 'uploading', 'restoring']);
 
 function clamp01(value) {
   const n = Number(value);

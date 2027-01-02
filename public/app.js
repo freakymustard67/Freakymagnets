@@ -1532,25 +1532,35 @@ function getStreamCardState(stream, origIdx) {
   if (job && job.status === 'ready' && isOffloadBlocking(job.offload)) {
     const offload = normalizeOffload(job.offload);
     const pct = offload ? offloadProgressPercent(offload) : 0;
-    const isOffloaded = offload?.state === 'offloaded';
-    const offloadStatusText = isOffloaded
-      ? '● On GitHub — restore to play'
-      : offload?.state === 'restoring'
-        ? `● Restoring from GitHub... ${pct}%`
-        : offload?.state === 'uploading'
-          ? `● Moving to GitHub... ${pct}%`
-          : '● GitHub transfer queued';
-    const offloadActionsHtml = isOffloaded
-      ? `<button type="button" class="btn btn-secondary btn-sm" data-stream-restore="${esc(job.id)}">Restore</button><button type="button" class="btn btn-ghost btn-sm" data-jump-downloads="1">Open Downloads</button>`
-      : `<button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>`;
-    const offloadActionsSig = `${isOffloaded ? 'offloaded' : `offload-${offload?.state || 'active'}`}|${job.id}|${pct}|${origIdx}`;
+    const offloadStatusText = offload?.state === 'restoring'
+      ? `● Restoring from GitHub... ${pct}%`
+      : offload?.state === 'uploading'
+        ? `● Moving to GitHub... ${pct}%`
+        : '● GitHub transfer queued';
+    const offloadActionsHtml = `<button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>`;
+    const offloadActionsSig = `offload-${offload?.state || 'active'}|${job.id}|${pct}|${origIdx}`;
     return {
-      cardStateClass: isOffloaded ? 'is-offloaded' : 'is-active',
+      cardStateClass: 'is-active',
       statusText: offloadStatusText,
-      statusClass: isOffloaded ? 'is-offloaded' : 'is-active',
+      statusClass: 'is-active',
       actionsHtml: offloadActionsHtml,
       actionsSig: offloadActionsSig,
-      sig: `offload|${isOffloaded ? 'offloaded' : offload?.state || ''}|${job.id}|${pct}|${offloadActionsSig}`,
+      sig: `offload|${offload?.state || ''}|${job.id}|${pct}|${offloadActionsSig}`,
+    };
+  }
+
+  if (job && job.status === 'ready' && normalizeOffload(job.offload)?.state === 'offloaded') {
+    return {
+      cardStateClass: 'is-ready is-offloaded',
+      statusText: '● On GitHub — streams directly',
+      statusClass: 'is-ready',
+      actionsHtml: `
+        <button type="button" class="btn btn-ready btn-sm" data-stream-play="${esc(job.id)}">Play</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-stream-copy-link="${esc(job.id)}">Copy Link</button>
+        <button type="button" class="btn btn-ghost btn-sm" data-stream-restore="${esc(job.id)}">Restore</button>
+      `,
+      actionsSig: `offloaded-ready|${job.id}|${origIdx}`,
+      sig: `offloaded-ready|${job.id}|${origIdx}`,
     };
   }
 

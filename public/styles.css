@@ -2749,6 +2749,36 @@ html:not(.auth-boot) .auth-boot-veil {
    Responsive Breakpoints
    ========================================================================== */
 
+@media (max-width: 1120px) {
+  .topbar-inner {
+    padding: 0 16px;
+    gap: 12px;
+  }
+
+  .topbar-actions {
+    gap: 8px;
+  }
+
+  .topbar-actions .btn-compact {
+    padding: 0;
+    width: 36px;
+    height: 36px;
+    justify-content: center;
+  }
+
+  .topbar-actions .btn-compact .hide-sm {
+    display: none;
+  }
+
+  .cache-pill {
+    padding: 0 11px;
+  }
+
+  .search-wrap {
+    min-width: 160px;
+  }
+}
+
 @media (max-width: 960px) {
   .mode-tabs {
     display: none;
