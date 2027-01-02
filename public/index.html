@@ -16,7 +16,7 @@
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23fbbf24'/%3E%3Cstop offset='1' stop-color='%23f97316'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%2312141c'/%3E%3Cpath d='M9 9v8a7 7 0 0 0 14 0V9h-4v8a3 3 0 0 1-6 0V9H9Z' fill='url(%23g)'/%3E%3Crect x='9' y='7' width='4' height='3' rx='1' fill='%23f4f5f8'/%3E%3Crect x='19' y='7' width='4' height='3' rx='1' fill='%23f4f5f8'/%3E%3C/svg%3E"
     />
-    <link rel="stylesheet" href="/styles.css?v=20270102f" />
+    <link rel="stylesheet" href="/styles.css?v=20270102g" />
     <link rel="stylesheet" href="/player.css?v=20270101a" />
   </head>
   <body>
@@ -258,6 +258,23 @@
             </div>
           </div>
 
+          <div class="cache-pool-cta-wrap">
+            <button type="button" class="btn btn-pool-open" id="openPoolViewBtn">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="7" rx="2"></rect>
+                <rect x="2" y="14" width="20" height="7" rx="2"></rect>
+                <path d="M6 6.5h.01M6 17.5h.01"></path>
+              </svg>
+              <span class="btn-pool-open-text">
+                <strong>Manage Storage Pool</strong>
+                <small id="openPoolBtnMeta">Adjust box quotas &amp; pool nodes</small>
+              </span>
+              <svg class="btn-pool-open-arrow" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m9 18 6-6-6-6"></path>
+              </svg>
+            </button>
+          </div>
+
           <details class="cache-items-details" id="cacheItemsDetails" hidden>
             <summary class="cache-items-summary">
               <span>Inspect cached entries</span>
@@ -267,7 +284,33 @@
           </details>
         </article>
 
-        <!-- Multi-Box Storage Pool Card -->
+        <!-- Job Filter Strip -->
+        <div class="jobs-toolbar">
+          <div class="filter-pills" id="jobFilterPills" role="tablist" aria-label="Filter jobs">
+            <button type="button" class="chip is-active" data-job-filter="all">All</button>
+            <button type="button" class="chip" data-job-filter="active">Active</button>
+            <button type="button" class="chip" data-job-filter="ready">Ready</button>
+            <button type="button" class="chip" data-job-filter="error">Error</button>
+          </div>
+          <span class="jobs-count-label" id="jobsCountLabel">0 items</span>
+        </div>
+
+        <div id="jobsList" class="jobs-list"></div>
+        <div id="jobsEmptyState" class="state-box" hidden></div>
+      </section>
+
+      <!-- DEDICATED MULTI-BOX STORAGE POOL VIEW -->
+      <section id="poolView" class="view" aria-label="Multi-box storage pool manager" hidden>
+        <div class="view-header">
+          <div class="view-heading-group">
+            <div class="title-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="poolBackBtn">← Back</button>
+              <h1 class="view-title">Storage Pool</h1>
+            </div>
+            <p class="view-subtitle">Allocate how many gigabytes each box contributes to your unified pool.</p>
+          </div>
+        </div>
+
         <article class="cache-card pool-card" id="poolCard">
           <div class="cache-card-top">
             <div class="cache-card-title-group">
@@ -279,7 +322,7 @@
                 </svg>
               </div>
               <div>
-                <h2 class="cache-card-title">Storage Pool</h2>
+                <h2 class="cache-card-title">Connected Boxes</h2>
                 <p class="cache-card-note" id="poolSummaryText">Adjust how much space each box contributes to the shared pool.</p>
               </div>
             </div>
@@ -323,20 +366,6 @@
 
           <div class="pool-nodes-list" id="poolNodesList"></div>
         </article>
-
-        <!-- Job Filter Strip -->
-        <div class="jobs-toolbar">
-          <div class="filter-pills" id="jobFilterPills" role="tablist" aria-label="Filter jobs">
-            <button type="button" class="chip is-active" data-job-filter="all">All</button>
-            <button type="button" class="chip" data-job-filter="active">Active</button>
-            <button type="button" class="chip" data-job-filter="ready">Ready</button>
-            <button type="button" class="chip" data-job-filter="error">Error</button>
-          </div>
-          <span class="jobs-count-label" id="jobsCountLabel">0 items</span>
-        </div>
-
-        <div id="jobsList" class="jobs-list"></div>
-        <div id="jobsEmptyState" class="state-box" hidden></div>
       </section>
     </main>
 
@@ -541,6 +570,6 @@
     <!-- TOAST CONTAINER -->
     <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="true"></div>
 
-    <script type="module" src="/app.js?v=20270102f"></script>
+    <script type="module" src="/app.js?v=20270102g"></script>
   </body>
 </html>

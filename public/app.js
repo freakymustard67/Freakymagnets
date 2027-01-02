@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102f';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102g';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,8 +8,8 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js?v=20270102f';
-import { createPoolController } from './pool.js?v=20270102f';
+} from './offload.js?v=20270102g';
+import { createPoolController } from './pool.js?v=20270102g';
 
 const GENRES = [
   'All',
@@ -158,6 +158,10 @@ const el = {
 
   discoverView: document.getElementById('discoverView'),
   downloadsView: document.getElementById('downloadsView'),
+  poolView: document.getElementById('poolView'),
+  openPoolViewBtn: document.getElementById('openPoolViewBtn'),
+  openPoolBtnMeta: document.getElementById('openPoolBtnMeta'),
+  poolBackBtn: document.getElementById('poolBackBtn'),
   catalogHeading: document.getElementById('catalogHeading'),
   catalogSubtitle: document.getElementById('catalogSubtitle'),
   catalogMeta: document.getElementById('catalogMeta'),
@@ -889,6 +893,8 @@ function handleUnauthorized() {
 function switchNav(target) {
   if (target === 'downloads') {
     state.view = 'downloads';
+  } else if (target === 'pool') {
+    state.view = 'pool';
   } else {
     state.view = 'discover';
     if (state.catalogType !== target) {
@@ -901,11 +907,12 @@ function switchNav(target) {
 
   el.discoverView.hidden = state.view !== 'discover';
   el.downloadsView.hidden = state.view !== 'downloads';
+  if (el.poolView) el.poolView.hidden = state.view !== 'pool';
 
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     const navTarget = btn.dataset.nav;
     const isActive =
-      (state.view === 'downloads' && navTarget === 'downloads') ||
+      ((state.view === 'downloads' || state.view === 'pool') && navTarget === 'downloads') ||
       (state.view === 'discover' && navTarget === state.catalogType);
     btn.classList.toggle('is-active', isActive);
   });
@@ -913,6 +920,8 @@ function switchNav(target) {
   if (state.view === 'downloads') {
     renderDownloads();
     renderCache();
+  } else if (state.view === 'pool' && poolController) {
+    poolController.load({ refresh: true });
   }
   renderMiniBar();
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2032,17 +2041,42 @@ function renderCache() {
   setStyleWidth(el.cachePillFill, `${pillPct.toFixed(1)}%`);
   el.cachePillFill.classList.toggle('is-high', pillPct >= 85);
 
-  // Cache Card
-  setText(el.cacheUsedLabel, `${formatBytes(used)} used`);
-  setText(el.cacheCapLabel, cap > 0 ? `of ${formatBytes(cap)} cap (${pct.toFixed(0)}%)` : 'No cap configured');
-  setStyleWidth(el.cacheProgressFill, `${pct.toFixed(1)}%`);
-  el.cacheProgressFill.classList.toggle('is-danger', pct >= 88);
-  setAttr(el.cacheProgressTrack, 'aria-valuenow', String(Math.round(pct)));
+  // Cache Card shows unified pool totals when peer boxes are active
+  const displayUsed = showPoolPill ? pillUsed : used;
+  const displayCap = showPoolPill ? pillCap : cap;
+  const displayPct = showPoolPill ? pillPct : pct;
+  const displayFreeDisk = showPoolPill && Number(pool.totalFreeDiskBytes) > 0
+    ? Number(pool.totalFreeDiskBytes)
+    : Number(cache?.freeDiskBytes) || 0;
+  const displayTotalDisk = showPoolPill && Number(pool.totalDiskBytes) > 0
+    ? Number(pool.totalDiskBytes)
+    : Number(cache?.totalDiskBytes) || 0;
+
+  setText(el.cacheUsedLabel, `${formatBytes(displayUsed)} used`);
+  setText(
+    el.cacheCapLabel,
+    displayCap > 0
+      ? `of ${formatBytes(displayCap)} ${showPoolPill ? 'pool cap' : 'cap'} (${displayPct.toFixed(0)}%)`
+      : 'No cap configured'
+  );
+  setStyleWidth(el.cacheProgressFill, `${displayPct.toFixed(1)}%`);
+  el.cacheProgressFill.classList.toggle('is-danger', displayPct >= 88);
+  setAttr(el.cacheProgressTrack, 'aria-valuenow', String(Math.round(displayPct)));
+
+  if (el.openPoolBtnMeta) {
+    if (showPoolPill) {
+      const online = Number(pool.onlineCount) || 0;
+      const enabled = Number(pool.enabledCount) || 0;
+      setText(el.openPoolBtnMeta, `${formatBytes(displayCap)} total · ${online}/${enabled} boxes online · Primary: ${formatBytes(used)} / ${formatBytes(cap)}`);
+    } else {
+      setText(el.openPoolBtnMeta, 'Adjust box quotas & pool nodes');
+    }
+  }
 
   const activeCount = getActiveJobs().length;
   setText(el.cacheItemCount, String(cache?.itemCount ?? 0));
-  setText(el.cacheFreeDisk, cache?.freeDiskBytes ? formatBytes(cache.freeDiskBytes) : '—');
-  setText(el.cacheTotalDisk, cache?.totalDiskBytes ? formatBytes(cache.totalDiskBytes) : '—');
+  setText(el.cacheFreeDisk, displayFreeDisk ? formatBytes(displayFreeDisk) : '—');
+  setText(el.cacheTotalDisk, displayTotalDisk ? formatBytes(displayTotalDisk) : '—');
   setText(el.cacheActiveCount, String(activeCount));
 
   const items = getCacheItems(cache);
@@ -3021,6 +3055,8 @@ function bindEvents() {
   // Cache pill & mini bar jump
   el.cachePillBtn.addEventListener('click', () => switchNav('downloads'));
   el.miniBarJumpBtn.addEventListener('click', () => switchNav('downloads'));
+  el.openPoolViewBtn?.addEventListener('click', () => switchNav('pool'));
+  el.poolBackBtn?.addEventListener('click', () => switchNav('downloads'));
 
   // Sign out
   el.signOutBtn.addEventListener('click', handleSignOut);
