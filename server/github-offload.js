@@ -30,8 +30,10 @@ const MANIFEST_MAX_BYTES = 64 * 1024 * 1024;
 const JSON_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 const UPLOAD_RESPONSE_MAX_BYTES = 4 * 1024 * 1024;
 const JSON_TIMEOUT_MS = 30_000;
-const UPLOAD_IDLE_TIMEOUT_MS = 120_000;
-const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
+const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60_000;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
+const UPLOAD_MAX_RETRIES = 2;
+const UPLOAD_RETRY_DELAY_MS = 3_000;
 const DELETE_TIMEOUT_MS = 10_000;
 const PROGRESS_PERSIST_INTERVAL_MS = 1_000;
 const MAX_REDIRECTS = 5;
@@ -409,6 +411,7 @@ function openRequest({ method, url, headers, body, timeoutMs = 0, idleTimeoutMs 
       if (settled) return;
       settled = true;
       clearTimer();
+      req.setTimeout(0);
       resolve({ req, res });
     });
     if (body === null || body === undefined) {
@@ -965,22 +968,43 @@ export class OffloadManager {
   async _uploadAsset({ releaseId, assetName, contentLength, bodyFactory }) {
     const cfg = resolveOffloadConfig(this.config);
     const url = `${cfg.uploadsUrl}/repos/${cfg.repo}/releases/${encodeURIComponent(releaseId)}/assets?name=${encodeURIComponent(assetName)}`;
-    const res = await httpJsonRequest({
-      method: 'POST',
-      url,
-      headers: this._githubHeaders(cfg, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(contentLength),
-      }),
-      bodyFactory,
-      timeoutMs: 0,
-      idleTimeoutMs: UPLOAD_IDLE_TIMEOUT_MS,
-      maxResponseBytes: UPLOAD_RESPONSE_MAX_BYTES,
-    });
-    if (res.status !== 201 && res.status !== 200 && res.status !== 202) {
-      throw githubHttpError(res.status, res.text);
+    let lastErr = null;
+    for (let attempt = 0; attempt <= UPLOAD_MAX_RETRIES; attempt += 1) {
+      try {
+        const res = await httpJsonRequest({
+          method: 'POST',
+          url,
+          headers: this._githubHeaders(cfg, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(contentLength),
+          }),
+          bodyFactory,
+          timeoutMs: 0,
+          idleTimeoutMs: UPLOAD_IDLE_TIMEOUT_MS,
+          maxResponseBytes: UPLOAD_RESPONSE_MAX_BYTES,
+        });
+        if (res.status === 201 || res.status === 200 || res.status === 202) {
+          return res.json || {};
+        }
+        const err = githubHttpError(res.status, res.text);
+        if ([502, 503, 504].includes(res.status) && attempt < UPLOAD_MAX_RETRIES) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, UPLOAD_RETRY_DELAY_MS * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      } catch (err) {
+        lastErr = err;
+        const retryable = err instanceof OffloadError
+          && /timed out|connection reset|socket hang up|aborted/i.test(err.message);
+        if (retryable && attempt < UPLOAD_MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, UPLOAD_RETRY_DELAY_MS * (attempt + 1)));
+          continue;
+        }
+        throw err;
+      }
     }
-    return res.json || {};
+    throw lastErr || new OffloadError(`Failed to upload ${assetName}`);
   }
 
   async _getReleaseByTag(tag) {
@@ -1237,11 +1261,13 @@ export class OffloadManager {
         const assetName = chunkAssetName(chunk.index);
         const ciphertextBytes = chunk.plaintextBytes + CHUNK_OVERHEAD_BYTES;
         let streamState = null;
+        let hashedInChunk = 0;
         const asset = await this._uploadAsset({
           releaseId,
           assetName,
           contentLength: ciphertextBytes,
           bodyFactory: () => {
+            let attemptOffset = 0;
             streamState = buildEncryptedChunkStream({
               filePath,
               offset: chunk.offset,
@@ -1251,7 +1277,14 @@ export class OffloadManager {
               chunkIndex: chunk.index,
               chunkCount: plan.chunkCount,
               iv,
-              onPlaintext: (piece) => fileHash.update(piece),
+              onPlaintext: (piece) => {
+                const start = attemptOffset;
+                attemptOffset += piece.length;
+                if (attemptOffset <= hashedInChunk) return;
+                const fresh = start < hashedInChunk ? piece.subarray(hashedInChunk - start) : piece;
+                fileHash.update(fresh);
+                hashedInChunk += fresh.length;
+              },
               onProgress: (bytesRead) => {
                 const uploadedBytes = chunk.offset + bytesRead;
                 this._updateRecord(id, {
