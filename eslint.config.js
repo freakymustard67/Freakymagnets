@@ -7,7 +7,7 @@ export default [
   },
   js.configs.recommended,
   {
-    files: ["server/**/*.js", "tests/**/*.js", "eslint.config.js"],
+    files: ["server/**/*.js", "tests/**/*.js", "scripts/**/*.mjs", "eslint.config.js"],
     languageOptions: {
       ecmaVersion: "latest",
       sourceType: "module",
