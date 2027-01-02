@@ -1,5 +1,14 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
+import {
+  deriveCacheOffloadBadge,
+  deriveJobOffloadView,
+  describeGithubConfig,
+  isOffloadBlocking,
+  normalizeOffload,
+  offloadProgressPercent,
+} from './offload.js';
+
 const GENRES = [
   'All',
   'Action',
@@ -75,6 +84,17 @@ const state = {
   jobFilter: 'all', // 'all' | 'active' | 'ready' | 'error'
   sseState: 'connecting', // 'connecting' | 'live' | 'polling' | 'unauthorized'
 
+  // GitHub offload configuration (GET /api/github/status)
+  github: {
+    loaded: false,
+    configured: false,
+    repo: null,
+    chunkBytes: 0,
+    maxChunkBytes: 0,
+    reason: null,
+  },
+  offloadAllBusy: false,
+
   // Session auth state (HttpOnly fm_session cookie; login lives at /login)
   authRequired: false,
   authenticated: false,
@@ -146,6 +166,10 @@ const el = {
   liveIndicator: document.getElementById('liveIndicator'),
   refreshJobsBtn: document.getElementById('refreshJobsBtn'),
   purgeCacheBtn: document.getElementById('purgeCacheBtn'),
+  offloadAllBtn: document.getElementById('offloadAllBtn'),
+  offloadAllBtnLabel: document.getElementById('offloadAllBtnLabel'),
+  offloadAllSpinner: document.getElementById('offloadAllSpinner'),
+  githubOffloadNote: document.getElementById('githubOffloadNote'),
   cacheUsedLabel: document.getElementById('cacheUsedLabel'),
   cacheCapLabel: document.getElementById('cacheCapLabel'),
   cacheProgressTrack: document.getElementById('cacheProgressTrack'),
@@ -571,15 +595,37 @@ async function copyText(text, successMsg = 'Copied to clipboard') {
   }
 }
 
-function showToast(message, variant = 'info') {
+function showToast(message, variant = 'info', options = {}) {
   const node = document.createElement('div');
   node.className = `toast is-${variant}`;
-  node.innerHTML = `<span class="toast-dot" aria-hidden="true"></span><span>${esc(message)}</span>`;
-  el.toastStack.appendChild(node);
-  setTimeout(() => {
+  node.innerHTML = `<span class="toast-dot" aria-hidden="true"></span><span class="toast-text">${esc(message)}</span>`;
+  let timer = null;
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimeout(timer);
     node.classList.add('is-leaving');
     setTimeout(() => node.remove(), 220);
-  }, 3400);
+  };
+  if (options && options.actionLabel && typeof options.onAction === 'function') {
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'toast-action';
+    actionBtn.textContent = options.actionLabel;
+    actionBtn.addEventListener('click', () => {
+      dismiss();
+      options.onAction();
+    });
+    node.appendChild(actionBtn);
+  }
+  const duration = Number(options?.durationMs) > 0
+    ? Number(options.durationMs)
+    : options?.actionLabel
+      ? 6000
+      : 3400;
+  timer = setTimeout(dismiss, duration);
+  el.toastStack.appendChild(node);
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -1470,6 +1516,31 @@ function getStreamCardState(stream, origIdx) {
   let actionsHtml = '';
   let actionsSig = '';
 
+  if (job && job.status === 'ready' && isOffloadBlocking(job.offload)) {
+    const offload = normalizeOffload(job.offload);
+    const pct = offload ? offloadProgressPercent(offload) : 0;
+    const isOffloaded = offload?.state === 'offloaded';
+    const offloadStatusText = isOffloaded
+      ? '● On GitHub — restore to play'
+      : offload?.state === 'restoring'
+        ? `● Restoring from GitHub... ${pct}%`
+        : offload?.state === 'uploading'
+          ? `● Moving to GitHub... ${pct}%`
+          : '● GitHub transfer queued';
+    const offloadActionsHtml = isOffloaded
+      ? `<button type="button" class="btn btn-secondary btn-sm" data-stream-restore="${esc(job.id)}">Restore</button><button type="button" class="btn btn-ghost btn-sm" data-jump-downloads="1">Open Downloads</button>`
+      : `<button type="button" class="btn btn-secondary btn-sm" data-jump-downloads="1">View Progress</button>`;
+    const offloadActionsSig = `${isOffloaded ? 'offloaded' : `offload-${offload?.state || 'active'}`}|${job.id}|${pct}|${origIdx}`;
+    return {
+      cardStateClass: isOffloaded ? 'is-offloaded' : 'is-active',
+      statusText: offloadStatusText,
+      statusClass: isOffloaded ? 'is-offloaded' : 'is-active',
+      actionsHtml: offloadActionsHtml,
+      actionsSig: offloadActionsSig,
+      sig: `offload|${isOffloaded ? 'offloaded' : offload?.state || ''}|${job.id}|${pct}|${offloadActionsSig}`,
+    };
+  }
+
   if (stream.kind === 'hls') {
     const canNativeHls = Boolean(
       typeof el.playerVideo?.canPlayType === 'function' &&
@@ -1835,19 +1906,30 @@ function cacheItemView(item) {
   const name = item?.title || item?.filename || item?.name || id || 'Cached item';
   const size = item?.sizeBytes || item?.totalBytes || item?.bytes || 0;
   const when = item?.lastAccessedAt ? new Date(item.lastAccessedAt).toLocaleString() : '';
+  const offload = normalizeOffload(item?.offload);
+  const badge = deriveCacheOffloadBadge(item?.offload);
+  const offloaded = offload?.state === 'offloaded';
+  const sizeLabel = offloaded ? 'Stored on GitHub' : formatBytes(size);
   return {
     id: String(id),
     name: String(name),
-    sub: `${formatBytes(size)}${when ? ` · Last used ${when}` : ''}`,
+    sub: `${sizeLabel}${when ? ` · Last used ${when}` : ''}`,
+    badge,
   };
 }
 
 function renderCacheItemRow(item) {
   const view = cacheItemView(item);
+  const badgeHtml = view.badge
+    ? `<span class="offload-badge cache-item-badge ${esc(view.badge.variant)}" data-cache-offload-badge>${esc(view.badge.text)}</span>`
+    : `<span class="offload-badge cache-item-badge" data-cache-offload-badge hidden></span>`;
   return `
     <div class="cache-item-row" data-cache-id="${esc(view.id)}">
       <div class="cache-item-info">
-        <div class="cache-item-name">${esc(view.name)}</div>
+        <div class="cache-item-name-row">
+          <span class="cache-item-name">${esc(view.name)}</span>
+          ${badgeHtml}
+        </div>
         <div class="cache-item-sub">${esc(view.sub)}</div>
       </div>
       ${
@@ -1863,6 +1945,18 @@ function patchCacheItemRow(row, item) {
   const view = cacheItemView(item);
   setText(row.querySelector('.cache-item-name'), view.name);
   setText(row.querySelector('.cache-item-sub'), view.sub);
+  const badgeEl = row.querySelector('[data-cache-offload-badge]');
+  if (badgeEl) {
+    if (view.badge) {
+      setText(badgeEl, view.badge.text);
+      setClass(badgeEl, `offload-badge cache-item-badge ${view.badge.variant}`);
+      setHidden(badgeEl, false);
+    } else {
+      setText(badgeEl, '');
+      setClass(badgeEl, 'offload-badge cache-item-badge');
+      setHidden(badgeEl, true);
+    }
+  }
 }
 
 function renderCacheItems() {
@@ -2035,6 +2129,7 @@ function renderJobCardSkeleton(job) {
             <div class="job-title-line">
               <h3 class="job-title"></h3>
               <span class="job-ep-pill" hidden></span>
+              <span class="offload-badge" data-job-offload-badge hidden></span>
             </div>
             <p class="job-filename" hidden></p>
           </div>
@@ -2063,6 +2158,15 @@ function renderJobCardSkeleton(job) {
           <input type="text" class="direct-link-input" readonly aria-label="Direct HTTP link" data-select-on-click="1" />
           <button type="button" class="btn btn-secondary btn-sm" data-job-copy="${esc(job.id)}">Copy Link</button>
         </div>
+        <div class="job-offload-detail" data-job-offload-detail hidden>
+          <div class="job-offload-progress" data-job-offload-progress hidden>
+            <div class="progress-track progress-track-sm" role="progressbar" aria-label="GitHub transfer progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div class="progress-fill progress-violet progress-animated"></div>
+            </div>
+          </div>
+          <p class="job-offload-error" data-job-offload-error hidden></p>
+        </div>
+        <span class="sr-only" data-job-offload-live aria-live="polite"></span>
         <div class="job-actions">
           <button type="button" class="btn btn-ready btn-sm" data-job-play="${esc(job.id)}" hidden>
             <svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
@@ -2072,6 +2176,20 @@ function renderJobCardSkeleton(job) {
             <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
             <span>Download</span>
           </a>
+          <button type="button" class="btn btn-secondary btn-sm job-offload-btn" data-job-offload-move="${esc(job.id)}" hidden>
+            <span class="spinner job-offload-spinner" hidden aria-hidden="true"></span>
+            <svg class="job-offload-btn-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 13v8"/><path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/><path d="m8 17 4-4 4 4"/></svg>
+            <span class="job-offload-btn-label">Move to GitHub</span>
+          </button>
+          <a class="btn btn-secondary btn-sm job-offload-release" data-job-offload-release hidden target="_blank" rel="noopener noreferrer" aria-label="Open GitHub release">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+            <span>Release</span>
+          </a>
+          <button type="button" class="btn btn-secondary btn-sm job-offload-btn" data-job-offload-restore="${esc(job.id)}" hidden>
+            <span class="spinner job-offload-spinner" hidden aria-hidden="true"></span>
+            <svg class="job-offload-btn-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+            <span class="job-offload-btn-label">Restore</span>
+          </button>
           <span class="job-actions-spacer"></span>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
         </div>
@@ -2101,13 +2219,15 @@ function patchJobCard(card, job) {
         : status === 'resolving'
           ? 'progress-violet progress-indeterminate'
           : 'progress-sky progress-animated';
+  const offloadView = deriveJobOffloadView(job, state.github);
   const directUrl = jobDirectLink(job);
   const downloadUrl = jobDownloadLink(job);
-  const showDirect = Boolean(directUrl) && (status === 'ready' || status === 'downloading');
+  const showDirect = Boolean(directUrl) && (status === 'ready' || status === 'downloading') && !offloadView.blocking;
+  const showPlayback = (Boolean(directUrl) || offloadView.blocking) && (status === 'ready' || status === 'downloading');
   const epCode = job.type === 'series' ? formatEpCode(job.season, job.episode) : '';
   const title = job.title || job.filename || 'Untitled';
 
-  const cardClass = `job-card is-${status}`;
+  const cardClass = `job-card is-${status}${offloadView.state === 'offloaded' ? ' is-offloaded' : ''}`;
   if (card.className !== cardClass) card.className = cardClass;
 
   const img = card.querySelector('.job-poster img');
@@ -2126,6 +2246,11 @@ function patchJobCard(card, job) {
   const fileEl = card.querySelector('.job-filename');
   setText(fileEl, job.filename || '');
   setHidden(fileEl, !job.filename);
+
+  const offloadBadge = card.querySelector('[data-job-offload-badge]');
+  setText(offloadBadge, offloadView.badgeText);
+  setHidden(offloadBadge, !offloadView.badgeText);
+  setClass(offloadBadge, `offload-badge${offloadView.badgeText ? ' is-offloaded' : ''}`);
 
   const pill = card.querySelector('.status-pill');
   setClass(pill, `status-pill is-${status}`);
@@ -2166,18 +2291,75 @@ function patchJobCard(card, job) {
 
   const copyBtn = card.querySelector('[data-job-copy]');
   if (copyBtn && copyBtn.dataset.jobCopy !== job.id) copyBtn.dataset.jobCopy = job.id;
+
+  const offloadDetail = card.querySelector('[data-job-offload-detail]');
+  setHidden(offloadDetail, !offloadView.showDetail);
+  const offloadProgress = card.querySelector('[data-job-offload-progress]');
+  setHidden(offloadProgress, !offloadView.progressVisible);
+  if (offloadProgress && offloadView.progressVisible) {
+    const offloadFill = offloadProgress.querySelector('.progress-fill');
+    setStyleWidth(offloadFill, `${offloadView.progressPct}%`);
+    setAttr(offloadProgress.querySelector('.progress-track'), 'aria-valuenow', String(offloadView.progressPct));
+  }
+  const offloadError = card.querySelector('[data-job-offload-error]');
+  setHidden(offloadError, !offloadView.errorText);
+  setText(offloadError, offloadView.errorText);
+  const offloadLive = card.querySelector('[data-job-offload-live]');
+  setText(offloadLive, offloadView.liveText);
+
   const playBtn = card.querySelector('[data-job-play]');
   if (playBtn) {
     if (playBtn.dataset.jobPlay !== job.id) playBtn.dataset.jobPlay = job.id;
-    setHidden(playBtn, !showDirect);
+    setHidden(playBtn, !showPlayback);
+    setAttr(playBtn, 'aria-disabled', offloadView.blocking ? 'true' : 'false');
+    playBtn.classList.toggle('is-offload-blocked', offloadView.blocking);
+    setAttr(playBtn, 'title', offloadView.blocking ? 'File is on GitHub - restore it first' : '');
   }
   const downloadLink = card.querySelector('[data-job-download]');
   if (downloadLink) {
     if (downloadLink.dataset.jobDownload !== job.id) downloadLink.dataset.jobDownload = job.id;
-    setHidden(downloadLink, !showDirect);
+    setHidden(downloadLink, !showPlayback);
+    setAttr(downloadLink, 'aria-disabled', offloadView.blocking ? 'true' : 'false');
+    downloadLink.classList.toggle('is-offload-blocked', offloadView.blocking);
+    setAttr(downloadLink, 'title', offloadView.blocking ? 'File is on GitHub - restore it first' : '');
     if (downloadUrl) setAttr(downloadLink, 'href', downloadUrl);
     else if (downloadLink.hasAttribute('href')) downloadLink.removeAttribute('href');
   }
+
+  const moveBtn = card.querySelector('[data-job-offload-move]');
+  if (moveBtn) {
+    if (moveBtn.dataset.jobOffloadMove !== job.id) moveBtn.dataset.jobOffloadMove = job.id;
+    setHidden(moveBtn, !offloadView.moveVisible);
+    moveBtn.disabled = offloadView.moveDisabled;
+    setAttr(moveBtn, 'aria-disabled', offloadView.moveAriaDisabled ? 'true' : 'false');
+    moveBtn.classList.toggle('is-disabled', offloadView.moveAriaDisabled && !offloadView.moveDisabled);
+    moveBtn.classList.toggle('is-busy', offloadView.moveBusy);
+    setText(moveBtn.querySelector('.job-offload-btn-label'), offloadView.moveLabel);
+    setHidden(moveBtn.querySelector('.job-offload-spinner'), !offloadView.moveBusy);
+    setHidden(moveBtn.querySelector('.job-offload-btn-icon'), offloadView.moveBusy);
+    setAttr(moveBtn, 'title', !offloadView.configured ? offloadView.configHint : '');
+  }
+  const restoreBtn = card.querySelector('[data-job-offload-restore]');
+  if (restoreBtn) {
+    if (restoreBtn.dataset.jobOffloadRestore !== job.id) restoreBtn.dataset.jobOffloadRestore = job.id;
+    setHidden(restoreBtn, !offloadView.restoreVisible);
+    restoreBtn.disabled = offloadView.restoreDisabled;
+    setAttr(restoreBtn, 'aria-disabled', offloadView.restoreAriaDisabled ? 'true' : 'false');
+    restoreBtn.classList.toggle('is-disabled', offloadView.restoreAriaDisabled && !offloadView.restoreDisabled);
+    restoreBtn.classList.toggle('is-busy', offloadView.restoreBusy);
+    setText(restoreBtn.querySelector('.job-offload-btn-label'), offloadView.restoreLabel);
+    setHidden(restoreBtn.querySelector('.job-offload-spinner'), !offloadView.restoreBusy);
+    setHidden(restoreBtn.querySelector('.job-offload-btn-icon'), offloadView.restoreBusy);
+    setAttr(restoreBtn, 'title', !offloadView.configured ? offloadView.configHint : '');
+  }
+  const releaseLink = card.querySelector('[data-job-offload-release]');
+  if (releaseLink) {
+    const href = offloadView.releaseVisible && offloadView.releaseUrl ? safeUrl(offloadView.releaseUrl) : '';
+    setHidden(releaseLink, !href);
+    if (href) setAttr(releaseLink, 'href', href);
+    else if (releaseLink.hasAttribute('href')) releaseLink.removeAttribute('href');
+  }
+
   const deleteBtn = card.querySelector('[data-job-delete]');
   if (deleteBtn && deleteBtn.dataset.jobDelete !== job.id) deleteBtn.dataset.jobDelete = job.id;
 }
@@ -2210,7 +2392,12 @@ function renderMiniBar() {
 
 function openVideoPlayer(jobId) {
   const job = state.jobs.find((j) => j.id === jobId);
-  if (!job || !job.directUrl) return;
+  if (!job) return;
+  if (isOffloadBlocking(job.offload)) {
+    showOffloadBlockedToast(jobId);
+    return;
+  }
+  if (!job.directUrl) return;
   const direct = jobDirectLink(job);
   const download = jobDownloadLink(job);
   const epCode = job.type === 'series' ? ` ${formatEpCode(job.season, job.episode)}` : '';
@@ -2246,9 +2433,12 @@ async function deleteJob(jobId) {
   const activeStreams = Number(job?.activeStreams) || 0;
   const activeNote =
     activeStreams > 0 ? ` ${activeStreams} active stream${activeStreams === 1 ? '' : 's'} will be interrupted.` : '';
+  const onGithub = normalizeOffload(job?.offload)?.state === 'offloaded';
   const ok = await confirmDialog(
-    'Delete job & cached file?',
-    `Remove “${label}” from your queue and delete its local cached data?${activeNote}`,
+    onGithub ? 'Delete job & GitHub copy?' : 'Delete job & cached file?',
+    onGithub
+      ? `Remove “${label}” from your queue? This also deletes its GitHub release.${activeNote}`
+      : `Remove “${label}” from your queue and delete its local cached data?${activeNote}`,
     'Delete'
   );
   if (!ok) return;
@@ -2270,7 +2460,17 @@ async function deleteJob(jobId) {
 }
 
 async function deleteCacheItem(cacheId) {
-  const ok = await confirmDialog('Remove cached entry?', 'Delete this cached file from disk immediately?', 'Remove');
+  const item = getCacheItems(state.cache).find(
+    (entry) => String(entry?.id || entry?.key || '') === String(cacheId)
+  );
+  const onGithub = normalizeOffload(item?.offload)?.state === 'offloaded';
+  const ok = await confirmDialog(
+    'Remove cached entry?',
+    onGithub
+      ? 'This entry is stored on GitHub. Removing it deletes the cached record and its GitHub release.'
+      : 'Delete this cached file from disk immediately?',
+    'Remove'
+  );
   if (!ok) return;
   try {
     const data = await apiFetch(`/api/cache/${encodeURIComponent(cacheId)}`, { method: 'DELETE' });
@@ -2311,6 +2511,174 @@ async function purgeUnusedCache() {
   } finally {
     el.purgeCacheBtn.disabled = false;
   }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Offload
+// ---------------------------------------------------------------------------
+
+function findJobById(jobId) {
+  return state.jobs.find((job) => job.id === jobId) || null;
+}
+
+function renderGithubOffloadUi() {
+  const config = describeGithubConfig(state.github);
+  if (el.githubOffloadNote) {
+    setText(el.githubOffloadNote, config.hint);
+    el.githubOffloadNote.classList.toggle('is-warning', !config.configured);
+  }
+  if (el.offloadAllBtn) {
+    const busy = state.offloadAllBusy;
+    el.offloadAllBtn.disabled = busy;
+    el.offloadAllBtn.classList.toggle('is-disabled', !config.configured);
+    el.offloadAllBtn.classList.toggle('is-busy', busy);
+    setAttr(el.offloadAllBtn, 'aria-disabled', busy || !config.configured ? 'true' : 'false');
+    setAttr(el.offloadAllBtn, 'aria-busy', busy ? 'true' : 'false');
+    setAttr(el.offloadAllBtn, 'title', config.configured ? 'Move all completed local files to GitHub' : config.hint);
+    if (el.offloadAllBtnLabel) setText(el.offloadAllBtnLabel, busy ? 'Moving…' : 'Move all to GitHub');
+    setHidden(el.offloadAllSpinner, !busy);
+  }
+  if (state.view === 'downloads') renderDownloads();
+}
+
+async function fetchGithubStatus() {
+  try {
+    const data = await apiFetch('/api/github/status');
+    state.github = {
+      loaded: true,
+      configured: Boolean(data?.configured),
+      repo: typeof data?.repo === 'string' ? data.repo : null,
+      chunkBytes: Number(data?.chunkBytes) || 0,
+      maxChunkBytes: Number(data?.maxChunkBytes) || 0,
+      reason: typeof data?.reason === 'string' ? data.reason : null,
+    };
+  } catch (err) {
+    if (err?.unauthorized) return;
+    state.github = {
+      loaded: true,
+      configured: false,
+      repo: null,
+      chunkBytes: 0,
+      maxChunkBytes: 0,
+      reason: err?.message || 'Could not check server configuration',
+    };
+  }
+  renderGithubOffloadUi();
+}
+
+function applyOffloadUpdate(id, offload) {
+  if (!id) return;
+  const job = findJobById(id);
+  if (job) job.offload = offload;
+  const entry = getCacheItems(state.cache).find((item) => String(item?.id || item?.key || '') === String(id));
+  if (entry) entry.offload = offload;
+  if (state.playerJobId === id && isOffloadBlocking(offload)) closeModal(el.playerModal);
+  renderCache();
+  if (state.view === 'downloads') renderDownloads();
+  if (state.detailOpen && !state.streamsLoading && state.streams.length > 0) patchStreamsFromJobs();
+}
+
+async function startOffload(jobId) {
+  const job = findJobById(jobId);
+  if (!job) return;
+  const config = describeGithubConfig(state.github);
+  if (!config.configured) {
+    showToast(config.hint, 'info');
+    return;
+  }
+  const offload = normalizeOffload(job.offload);
+  if (isOffloadBlocking(offload)) return;
+  if (offload?.state === 'error' && (offload.releaseTag || offload.releaseUrl)) {
+    await startRestore(jobId);
+    return;
+  }
+  try {
+    const data = await apiFetch('/api/github/offload', { method: 'POST', body: { id: jobId } });
+    if (data?.offload) applyOffloadUpdate(jobId, data.offload);
+    showToast('Queued to move to GitHub.', 'success');
+  } catch (err) {
+    if (err?.unauthorized) return;
+    showToast(`Could not move to GitHub: ${err.message}`, 'error');
+    fetchJobsSnapshot();
+  }
+}
+
+async function startRestore(jobId) {
+  const job = findJobById(jobId);
+  if (!job) return;
+  const config = describeGithubConfig(state.github);
+  if (!config.configured) {
+    showToast(config.hint, 'info');
+    return;
+  }
+  const offload = normalizeOffload(job.offload);
+  if (!offload) return;
+  if (offload.state !== 'offloaded' && offload.state !== 'error') return;
+  try {
+    const data = await apiFetch('/api/github/restore', { method: 'POST', body: { id: jobId } });
+    if (data?.offload) applyOffloadUpdate(jobId, data.offload);
+    showToast('Restoring file from GitHub…', 'info');
+  } catch (err) {
+    if (err?.unauthorized) return;
+    showToast(`Could not restore from GitHub: ${err.message}`, 'error');
+    fetchJobsSnapshot();
+  }
+}
+
+async function offloadAllCache() {
+  const config = describeGithubConfig(state.github);
+  if (!config.configured) {
+    showToast(config.hint, 'info');
+    return;
+  }
+  if (state.offloadAllBusy) return;
+  state.offloadAllBusy = true;
+  renderGithubOffloadUi();
+  try {
+    const data = await apiFetch('/api/github/offload-all', { method: 'POST', body: {} });
+    const queued = Array.isArray(data?.queued) ? data.queued.map(String) : [];
+    if (queued.length === 0) {
+      showToast('Nothing to move', 'info');
+    } else {
+      const now = Date.now();
+      for (const id of queued) {
+        const optimistic = {
+          state: 'queued',
+          progress: 0,
+          uploadedBytes: 0,
+          totalBytes: 0,
+          chunkIndex: 0,
+          chunkCount: 0,
+          releaseTag: null,
+          releaseUrl: null,
+          error: null,
+          updatedAt: now,
+        };
+        const job = findJobById(id);
+        if (job) job.offload = { ...optimistic };
+        const entry = getCacheItems(state.cache).find((item) => String(item?.id || item?.key || '') === id);
+        if (entry) entry.offload = { ...optimistic };
+      }
+      renderCache();
+      if (state.view === 'downloads') renderDownloads();
+      showToast(`Queued ${queued.length} file${queued.length === 1 ? '' : 's'} to move to GitHub.`, 'success');
+      fetchJobsSnapshot();
+    }
+  } catch (err) {
+    if (!err?.unauthorized) showToast(`Could not queue GitHub move: ${err.message}`, 'error');
+  } finally {
+    state.offloadAllBusy = false;
+    renderGithubOffloadUi();
+  }
+}
+
+function showOffloadBlockedToast(jobId) {
+  const job = findJobById(jobId);
+  const offload = normalizeOffload(job?.offload);
+  const options = offload?.state === 'offloaded'
+    ? { actionLabel: 'Restore', onAction: () => startRestore(jobId) }
+    : undefined;
+  showToast('File is on GitHub - restore it first', 'info', options);
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,6 +3028,7 @@ function bindEvents() {
     showToast(refreshed ? 'Queue refreshed.' : 'Could not refresh queue.', refreshed ? 'info' : 'error');
   });
   el.purgeCacheBtn.addEventListener('click', purgeUnusedCache);
+  el.offloadAllBtn.addEventListener('click', offloadAllCache);
 
   // Job filter pills
   el.jobFilterPills.addEventListener('click', (evt) => {
@@ -2683,9 +3052,37 @@ function bindEvents() {
       if (job?.directUrl) copyText(jobDirectLink(job), 'Direct link copied!');
       return;
     }
+    const offloadMoveBtn = evt.target.closest('[data-job-offload-move]');
+    if (offloadMoveBtn) {
+      startOffload(offloadMoveBtn.dataset.jobOffloadMove);
+      return;
+    }
+    const offloadRestoreBtn = evt.target.closest('[data-job-offload-restore]');
+    if (offloadRestoreBtn) {
+      startRestore(offloadRestoreBtn.dataset.jobOffloadRestore);
+      return;
+    }
     const playBtn = evt.target.closest('[data-job-play]');
     if (playBtn) {
-      openVideoPlayer(playBtn.dataset.jobPlay);
+      const jobId = playBtn.dataset.jobPlay;
+      const job = findJobById(jobId);
+      if (job && isOffloadBlocking(job.offload)) {
+        evt.preventDefault();
+        showOffloadBlockedToast(jobId);
+        return;
+      }
+      openVideoPlayer(jobId);
+      return;
+    }
+    const downloadLink = evt.target.closest('[data-job-download]');
+    if (downloadLink) {
+      const jobId = downloadLink.dataset.jobDownload;
+      const job = findJobById(jobId);
+      if (job && isOffloadBlocking(job.offload)) {
+        evt.preventDefault();
+        showOffloadBlockedToast(jobId);
+        return;
+      }
       return;
     }
     const delBtn = evt.target.closest('[data-job-delete]');
@@ -2792,6 +3189,11 @@ function bindEvents() {
     const playBtn = evt.target.closest('[data-stream-play]');
     if (playBtn) {
       openVideoPlayer(playBtn.dataset.streamPlay);
+      return;
+    }
+    const streamRestoreBtn = evt.target.closest('[data-stream-restore]');
+    if (streamRestoreBtn) {
+      startRestore(streamRestoreBtn.dataset.streamRestore);
       return;
     }
     const jumpBtn = evt.target.closest('[data-jump-downloads]');
@@ -2934,6 +3336,7 @@ async function init() {
   bindEvents();
   renderAuthUi();
   renderCache();
+  renderGithubOffloadUi();
 
   const session = await fetchSessionState();
   state.authRequired = session.authRequired;
@@ -2951,7 +3354,7 @@ async function init() {
   renderAuthUi();
   revealApp();
   setSseIndicator('connecting');
-  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot()]);
+  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot(), fetchGithubStatus()]);
   if (state.authState === 'unauthorized') return;
   connectEvents();
 }
