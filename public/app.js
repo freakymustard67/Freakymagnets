@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102e';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102f';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,7 +8,8 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js?v=20270102e';
+} from './offload.js?v=20270102f';
+import { createPoolController } from './pool.js?v=20270102f';
 
 const GENRES = [
   'All',
@@ -82,6 +83,7 @@ const state = {
 
   jobs: [],
   cache: null,
+  pool: null,
   jobFilter: 'all', // 'all' | 'active' | 'ready' | 'error'
   sseState: 'connecting', // 'connecting' | 'live' | 'polling' | 'unauthorized'
 
@@ -1897,6 +1899,10 @@ function applyServerState(payload) {
   if (payload.cache && typeof payload.cache === 'object') {
     applyCacheStats(payload.cache);
   }
+  if (payload.pool && typeof payload.pool === 'object') {
+    state.pool = payload.pool;
+    if (poolController) poolController.setSummary(payload.pool);
+  }
   renderBadges();
   renderCache();
   renderMiniBar();
@@ -2016,10 +2022,15 @@ function renderCache() {
   const cap = Number(cache?.capBytes) || 0;
   const pct = cap > 0 ? Math.min(100, Math.max(0, (used / cap) * 100)) : 0;
 
-  // Topbar pill
-  setText(el.cachePillText, cap > 0 ? `${formatGB(used)} / ${formatGB(cap)} GB` : `${formatBytes(used)}`);
-  setStyleWidth(el.cachePillFill, `${pct.toFixed(1)}%`);
-  el.cachePillFill.classList.toggle('is-high', pct >= 85);
+  // Topbar pill shows combined pool usage/quota when peer boxes are registered
+  const pool = state.pool;
+  const showPoolPill = pool && Number(pool.peerCount) > 0 && Number(pool.totalCapBytes) > 0;
+  const pillUsed = showPoolPill ? (Number(pool.totalUsedBytes) || 0) : used;
+  const pillCap = showPoolPill ? (Number(pool.totalCapBytes) || 0) : cap;
+  const pillPct = pillCap > 0 ? Math.min(100, Math.max(0, (pillUsed / pillCap) * 100)) : 0;
+  setText(el.cachePillText, pillCap > 0 ? `${formatGB(pillUsed)} / ${formatGB(pillCap)} GB` : `${formatBytes(pillUsed)}`);
+  setStyleWidth(el.cachePillFill, `${pillPct.toFixed(1)}%`);
+  el.cachePillFill.classList.toggle('is-high', pillPct >= 85);
 
   // Cache Card
   setText(el.cacheUsedLabel, `${formatBytes(used)} used`);
@@ -2150,6 +2161,7 @@ function renderJobCardSkeleton(job) {
               <h3 class="job-title"></h3>
               <span class="job-ep-pill" hidden></span>
               <span class="offload-badge" data-job-offload-badge hidden></span>
+              <span class="pool-badge" data-job-pool-badge hidden></span>
             </div>
             <p class="job-filename" hidden></p>
           </div>
@@ -2210,6 +2222,8 @@ function renderJobCardSkeleton(job) {
             <svg class="job-offload-btn-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
             <span class="job-offload-btn-label">Restore</span>
           </button>
+          <button type="button" class="btn btn-secondary btn-sm" data-job-pool-move="${esc(job.id)}" hidden>Move to Pool</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-job-pool-pull="${esc(job.id)}" hidden>Bring Local</button>
           <span class="job-actions-spacer"></span>
           <button type="button" class="btn btn-danger-ghost btn-sm" data-job-delete="${esc(job.id)}">Delete</button>
         </div>
@@ -2372,6 +2386,26 @@ function patchJobCard(card, job) {
     setHidden(restoreBtn.querySelector('.job-offload-btn-icon'), offloadView.restoreBusy);
     setAttr(restoreBtn, 'title', !offloadView.configured ? offloadView.configHint : '');
   }
+  const poolBadge = card.querySelector('[data-job-pool-badge]');
+  const onPoolNode = Boolean(job.storageNode?.nodeId);
+  if (poolBadge) {
+    setHidden(poolBadge, !onPoolNode);
+    if (onPoolNode) setText(poolBadge, `On ${job.storageNode.label || job.storageNode.nodeId}`);
+  }
+  const hasPeers = Number(state.pool?.peerCount) > 0;
+  const offloadState = normalizeOffload(job.offload)?.state || '';
+  const poolMoveBtn = card.querySelector('[data-job-pool-move]');
+  if (poolMoveBtn) {
+    if (poolMoveBtn.dataset.jobPoolMove !== job.id) poolMoveBtn.dataset.jobPoolMove = job.id;
+    const showPoolMove = status === 'ready' && hasPeers && !onPoolNode && !offloadState;
+    setHidden(poolMoveBtn, !showPoolMove);
+  }
+  const poolPullBtn = card.querySelector('[data-job-pool-pull]');
+  if (poolPullBtn) {
+    if (poolPullBtn.dataset.jobPoolPull !== job.id) poolPullBtn.dataset.jobPoolPull = job.id;
+    setHidden(poolPullBtn, !(status === 'ready' && onPoolNode));
+  }
+
   const releaseLink = card.querySelector('[data-job-offload-release]');
   if (releaseLink) {
     const href = offloadView.releaseVisible && offloadView.releaseUrl ? safeUrl(offloadView.releaseUrl) : '';
@@ -3094,6 +3128,50 @@ function bindEvents() {
       startRestore(offloadRestoreBtn.dataset.jobOffloadRestore);
       return;
     }
+    const poolMoveBtn = evt.target.closest('[data-job-pool-move]');
+    if (poolMoveBtn) {
+      const id = poolMoveBtn.dataset.jobPoolMove;
+      poolMoveBtn.disabled = true;
+      poolMoveBtn.textContent = 'Moving…';
+      apiFetch('/api/pool/move', { method: 'POST', body: { id } })
+        .then((res) => {
+          showToast(`Moved to ${res.storageNode?.label || 'pool box'}! Direct link still works.`, 'success');
+          if (res.pool) {
+            state.pool = res.pool;
+            if (poolController) poolController.load({ refresh: false });
+          }
+          if (res.cache) applyCacheStats(res.cache);
+          fetchJobsSnapshot();
+        })
+        .catch((err) => showToast(err?.message || 'Move to pool failed', 'error'))
+        .finally(() => {
+          poolMoveBtn.disabled = false;
+          poolMoveBtn.textContent = 'Move to Pool';
+        });
+      return;
+    }
+    const poolPullBtn = evt.target.closest('[data-job-pool-pull]');
+    if (poolPullBtn) {
+      const id = poolPullBtn.dataset.jobPoolPull;
+      poolPullBtn.disabled = true;
+      poolPullBtn.textContent = 'Pulling…';
+      apiFetch('/api/pool/pull', { method: 'POST', body: { id } })
+        .then((res) => {
+          showToast('File moved back to primary box.', 'success');
+          if (res.pool) {
+            state.pool = res.pool;
+            if (poolController) poolController.load({ refresh: false });
+          }
+          if (res.cache) applyCacheStats(res.cache);
+          fetchJobsSnapshot();
+        })
+        .catch((err) => showToast(err?.message || 'Pull failed', 'error'))
+        .finally(() => {
+          poolPullBtn.disabled = false;
+          poolPullBtn.textContent = 'Bring Local';
+        });
+      return;
+    }
     const playBtn = evt.target.closest('[data-job-play]');
     if (playBtn) {
       const jobId = playBtn.dataset.jobPlay;
@@ -3344,12 +3422,24 @@ async function fetchSessionState() {
   return { authRequired: false, authenticated: true };
 }
 
+let poolController = null;
+
 async function init() {
   try {
     localStorage.removeItem('freakymagnets.accessToken');
   } catch {
     // storage unavailable — nothing to clean up
   }
+  poolController = createPoolController({
+    apiFetch,
+    showToast,
+    onPoolChanged: (poolData, cacheData) => {
+      if (poolData) state.pool = poolData;
+      if (cacheData) applyCacheStats(cacheData);
+      renderCache();
+      if (state.view === 'downloads') renderDownloads();
+    },
+  });
   renderGenreChips();
   bindEvents();
   renderAuthUi();
@@ -3372,7 +3462,12 @@ async function init() {
   renderAuthUi();
   revealApp();
   setSseIndicator('connecting');
-  await Promise.allSettled([loadCatalog({ reset: true }), fetchJobsSnapshot(), fetchGithubStatus()]);
+  await Promise.allSettled([
+    loadCatalog({ reset: true }),
+    fetchJobsSnapshot(),
+    fetchGithubStatus(),
+    poolController.load({ refresh: true }),
+  ]);
   if (state.authState === 'unauthorized') return;
   connectEvents();
 }

@@ -104,6 +104,7 @@ export class LeecherManager {
     this.activeStreamCounts = new Map();
     this.torrentStreamCounts = new Map();
     this.closing = false;
+    this.poolManager = null;
 
     this.cache.getProtectedIds = () => this.getProtectedIds();
     this.cache.onEvict = (id) => {
@@ -112,6 +113,10 @@ export class LeecherManager {
         this.jobs.delete(id);
       }
     };
+  }
+
+  setPoolManager(poolManager) {
+    this.poolManager = poolManager || null;
   }
 
   _restoredJob(entry, magnet, overrides = {}) {
@@ -181,11 +186,12 @@ export class LeecherManager {
 
       if (entry.status === 'ready') {
         const offloadState = entry.offload?.state;
-        if (offloadState === 'offloaded' || offloadState === 'restoring') {
+        if (offloadState === 'offloaded' || offloadState === 'restoring' || entry.storageNode?.nodeId) {
+          const remoteSize = entry.storageNode?.sizeBytes || entry.offload?.totalBytes || 0;
           this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
             filename: entry.filename || entry.id,
-            downloadedBytes: 0,
-            totalBytes: 0,
+            downloadedBytes: remoteSize,
+            totalBytes: remoteSize,
           }));
           continue;
         }
@@ -349,9 +355,14 @@ export class LeecherManager {
     const directUrl = `${prefix}/dl/${job.id}/${encodedName}`;
     const downloadUrl = `${directUrl}?download=1`;
     const offload = sanitizeOffloadRecord(this.cache.getEntry(job.id)?.offload);
+    const storageNode = this.cache.getEntry(job.id)?.storageNode || null;
     const offloadedTotal = offload?.state === 'offloaded' && offload.totalBytes > 0
       ? Math.max(0, Math.floor(offload.totalBytes))
       : 0;
+    const poolTotal = storageNode?.nodeId && storageNode.sizeBytes > 0
+      ? Math.max(0, Math.floor(storageNode.sizeBytes))
+      : 0;
+    const remoteTotal = offloadedTotal || poolTotal;
 
     return {
       id: job.id,
@@ -368,8 +379,8 @@ export class LeecherManager {
       poster: job.poster,
       status: job.status,
       progress: Number((job.progress || 0).toFixed(4)),
-      downloadedBytes: offloadedTotal || Math.max(0, Math.floor(job.downloadedBytes || 0)),
-      totalBytes: offloadedTotal || Math.max(0, Math.floor(job.totalBytes || 0)),
+      downloadedBytes: remoteTotal || Math.max(0, Math.floor(job.downloadedBytes || 0)),
+      totalBytes: remoteTotal || Math.max(0, Math.floor(job.totalBytes || 0)),
       downloadSpeed: Math.max(0, Math.floor(job.downloadSpeed || 0)),
       uploadSpeed: Math.max(0, Math.floor(job.uploadSpeed || 0)),
       peers: Math.max(0, Math.floor(job.peers || 0)),
@@ -383,6 +394,7 @@ export class LeecherManager {
       directUrl,
       downloadUrl,
       offload,
+      storageNode,
     };
   }
 
@@ -1809,6 +1821,77 @@ export class LeecherManager {
     // 1. Prefer serving directly from completed file on disk
     const diskPath = this.cache.resolveEntryFile(job?.relativeFilePath ? { id, relativeFilePath: job.relativeFilePath } : cacheEntry);
     const diskReady = status === 'ready' && diskPath && fs.existsSync(diskPath);
+
+    // 1b. Proxy transparently from peer storage pool box if stored remotely
+    const storageNode = cacheEntry?.storageNode;
+    if (!diskReady && storageNode?.nodeId && this.poolManager) {
+      let remote;
+      try {
+        remote = await this.poolManager.openRemoteStream(storageNode, id, {
+          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+          range: req.headers.range || null,
+        });
+      } catch (err) {
+        if (!res.headersSent) {
+          res.status(Number.isInteger(err?.statusCode) ? err.statusCode : 502).json({
+            error: err?.message || 'Failed to stream file from storage pool box',
+            code: 'POOL_STREAM_ERROR',
+          });
+        }
+        return;
+      }
+      if (remote.status === 416) {
+        res.status(416);
+        if (remote.headers['content-range']) res.setHeader('Content-Range', remote.headers['content-range']);
+        remote.abort();
+        res.end();
+        return;
+      }
+      if (remote.status < 200 || remote.status >= 300) {
+        remote.stream.resume();
+        res.status(remote.status >= 400 ? remote.status : 502).json({
+          error: `Pool box "${storageNode.label}" returned HTTP ${remote.status}`,
+          code: 'POOL_STREAM_ERROR',
+        });
+        return;
+      }
+      if (req.method !== 'HEAD' && !this._ensureStreamCapacity(res)) {
+        remote.abort();
+        return;
+      }
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', disposition);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.status(remote.status);
+      if (remote.headers['content-range']) res.setHeader('Content-Range', remote.headers['content-range']);
+      if (remote.headers['content-length']) res.setHeader('Content-Length', remote.headers['content-length']);
+      if (req.method === 'HEAD') {
+        remote.abort();
+        res.end();
+        return;
+      }
+      if (typeof res.flushHeaders === 'function') res.flushHeaders();
+      this._incrementStream(id);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        this._decrementStream(id);
+      };
+      req.on('close', () => {
+        remote.abort();
+        release();
+      });
+      res.on('finish', release);
+      res.on('close', release);
+      remote.stream.on('error', () => {
+        release();
+        if (!res.writableEnded) res.destroy();
+      });
+      remote.stream.pipe(res);
+      return;
+    }
 
     const offloadState = cacheEntry?.offload?.state;
     if (!diskReady && offloadState === 'offloaded' && this.offloadManager?.canStreamOffloaded(id)) {

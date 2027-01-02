@@ -38,13 +38,32 @@ export function sanitizeOffloadRecord(value) {
   };
 }
 
+export function isPoolLocked(entry) {
+  return Boolean(entry?.storageNode?.nodeId);
+}
+
 /**
- * Entries with an active or completed offload record are locked against
- * LRU eviction, purge, and missing-file maintenance pruning.
+ * Entries with an active or completed offload record (or stored on a pool peer)
+ * are locked against LRU eviction, purge, and missing-file maintenance pruning.
  */
 export function isOffloadLocked(entry) {
+  if (isPoolLocked(entry)) return true;
   const state = entry?.offload?.state;
   return state === 'offloaded' || state === 'restoring' || state === 'queued' || state === 'uploading';
+}
+
+function sanitizeStorageNode(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const nodeId = typeof value.nodeId === 'string' ? value.nodeId.trim().toLowerCase() : '';
+  if (!nodeId || nodeId === 'local') return null;
+  const sizeBytes = Number(value.sizeBytes);
+  return {
+    nodeId,
+    label: typeof value.label === 'string' && value.label.trim() ? value.label.trim().slice(0, 64) : nodeId,
+    filename: typeof value.filename === 'string' ? value.filename : '',
+    sizeBytes: Number.isFinite(sizeBytes) && sizeBytes >= 0 ? Math.floor(sizeBytes) : 0,
+    movedAt: toNonNegativeInt(value.movedAt),
+  };
 }
 
 /**
@@ -194,6 +213,7 @@ export class DiskCacheManager {
         createdAt: now,
         lastAccessedAt: now,
         offload: null,
+        storageNode: null,
       });
     }
     if (this.entries.size > 0) {
@@ -269,6 +289,7 @@ export class DiskCacheManager {
         createdAt: item.createdAt || Date.now(),
         lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
         offload: sanitizeOffloadRecord(item.offload),
+        storageNode: sanitizeStorageNode(item.storageNode),
       });
     }
     return { corrupted: false };
@@ -336,7 +357,7 @@ export class DiskCacheManager {
   _reconcileDiskSizes() {
     for (const entry of this.entries.values()) {
       const offloadState = entry.offload?.state;
-      if (offloadState === 'offloaded' || offloadState === 'restoring') {
+      if (offloadState === 'offloaded' || offloadState === 'restoring' || isPoolLocked(entry)) {
         entry.sizeBytes = 0;
         continue;
       }
@@ -424,6 +445,9 @@ export class DiskCacheManager {
       offload: data.offload !== undefined
         ? sanitizeOffloadRecord(data.offload)
         : (existing?.offload ?? null),
+      storageNode: data.storageNode !== undefined
+        ? sanitizeStorageNode(data.storageNode)
+        : (existing?.storageNode ?? null),
     };
 
     this.entries.set(entry.id, entry);
@@ -503,6 +527,7 @@ export class DiskCacheManager {
       stats.entries = this.listEntries().map((entry) => ({
         ...entry,
         offload: entry.offload ? sanitizeOffloadRecord(entry.offload) : null,
+        storageNode: entry.storageNode ? sanitizeStorageNode(entry.storageNode) : null,
       }));
     }
     return stats;

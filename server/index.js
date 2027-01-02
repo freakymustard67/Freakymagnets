@@ -10,6 +10,7 @@ import { registerStremioRoutes } from './stremio.js';
 import { createHlsSigner, registerHlsProxyRoutes } from './hls-proxy.js';
 import { SseHub } from './sse.js';
 import { OffloadManager } from './github-offload.js';
+import { PoolManager } from './pool.js';
 import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
 import { createSessionManager, sanitizeNextPath, timingSafeEqualStrings } from './session.js';
 import { isValidJobId } from './torrent-parser.js';
@@ -275,10 +276,18 @@ export function createApp({
     logger,
   }).init();
 
+  const pool = new PoolManager({
+    cache,
+    leecher,
+    localLabel: process.env.POOL_LOCAL_LABEL || 'titanium (primary)',
+    logger,
+  }).init();
+
   const sseHub = new SseHub({
     buildSnapshot: (baseUrl) => JSON.stringify({
       jobs: leecher.listJobs(baseUrl),
       cache: cache.getStats({ includeEntries: true }),
+      pool: pool.getSummary(),
     }),
     intervalMs: config.sseIntervalMs ?? SSE_INTERVAL_MS,
     heartbeatMs: SSE_HEARTBEAT_MS,
@@ -586,6 +595,7 @@ export function createApp({
     res.json({
       jobs: leecher.listJobs(baseUrl),
       cache: cache.getStats({ includeEntries: true }),
+      pool: pool.getSummary(),
     });
   });
 
@@ -612,9 +622,13 @@ export function createApp({
         return;
       }
       const record = cache.getEntry(id)?.offload || null;
+      const storageNode = cache.getEntry(id)?.storageNode || null;
       leecher.removeJob(id);
       if (record?.releaseTag) {
         await offload.deleteRemoteRelease(record);
+      }
+      if (storageNode?.nodeId) {
+        await pool.deleteRemoteFile(storageNode, id);
       }
       res.json({
         ok: true,
@@ -649,9 +663,13 @@ export function createApp({
         return;
       }
       const record = cache.getEntry(id)?.offload || null;
+      const storageNode = cache.getEntry(id)?.storageNode || null;
       leecher.removeJob(id);
       if (record?.releaseTag) {
         await offload.deleteRemoteRelease(record);
+      }
+      if (storageNode?.nodeId) {
+        await pool.deleteRemoteFile(storageNode, id);
       }
       res.json({
         ok: true,
@@ -711,6 +729,99 @@ export function createApp({
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       const record = offload.requestRestore(id);
       res.status(202).json({ ok: true, offload: record });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  // Storage Pool endpoints (multi-box quota management & lossless file placement)
+  app.get('/api/pool', async (req, res, next) => {
+    try {
+      const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const status = refresh ? await pool.probeAll({ force: true }) : pool.getStatus();
+      res.json(status);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/pool/probe', purgeOriginGuard, async (_req, res, next) => {
+    try {
+      res.json(await pool.probeAll({ force: true }));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/pool/nodes', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const node = await pool.addNode(req.body && typeof req.body === 'object' ? req.body : {});
+      res.status(201).json({ ok: true, node, pool: pool.getStatus() });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.patch('/api/pool/nodes/:id', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const node = await pool.updateNode(req.params.id, req.body && typeof req.body === 'object' ? req.body : {});
+      res.json({ ok: true, node, pool: pool.getStatus(), cache: cache.getStats({ includeEntries: true }) });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.delete('/api/pool/nodes/:id', purgeOriginGuard, (req, res, next) => {
+    try {
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const result = pool.deleteNode(req.params.id, { force });
+      res.json({ ...result, pool: pool.getStatus() });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/pool/nodes/:id/probe', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const node = await pool.probeNode(req.params.id, { force: true });
+      res.json({ ok: true, node, pool: pool.getStatus() });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/pool/bulk-quota', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const status = await pool.setBulkQuota({
+        quotaGb: body.quotaGb,
+        quotaBytes: body.quotaBytes,
+        includeLocal: Boolean(body.includeLocal),
+      });
+      res.json({ ok: true, pool: status, cache: cache.getStats({ includeEntries: true }) });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/pool/move', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const nodeId = typeof body.nodeId === 'string' && body.nodeId.trim() ? body.nodeId.trim() : null;
+      const result = await pool.moveEntryToNode(id, nodeId);
+      res.json({ ...result, pool: pool.getStatus(), cache: cache.getStats({ includeEntries: true }) });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/pool/pull', purgeOriginGuard, async (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const result = await pool.pullEntryToLocal(id);
+      res.json({ ...result, pool: pool.getStatus(), cache: cache.getStats({ includeEntries: true }) });
     } catch (err) {
       sendOffloadError(res, next, err);
     }
@@ -875,7 +986,7 @@ export function createApp({
     res.status(statusCode).json(body);
   });
 
-  return { app, cache, upstream, leecher, config, sseHub, offload };
+  return { app, cache, upstream, leecher, config, sseHub, offload, pool };
 }
 
 export function applyServerTimeouts(server, config = {}) {
