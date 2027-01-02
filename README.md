@@ -58,6 +58,12 @@ All settings are loaded from environment variables (and `.env` if present via No
 | `MAX_CONCURRENT_STREAMS` / `MAX_STREAMS_PER_IP` | `16` / `4` | Concurrent `/dl` stream caps |
 | `STREAM_IDLE_TIMEOUT_MS` | `120000` | Destroy idle `/dl` streams (`0` disables) |
 | `RATE_LIMIT_LEECH_PER_MIN` / `RATE_LIMIT_API_PER_MIN` / `RATE_LIMIT_DL_PER_MIN` / `RATE_LIMIT_SSE_PER_MIN` / `RATE_LIMIT_HEALTH_PER_MIN` | `30` / `240` / `600` / `30` / `240` | Per-IP token-bucket rate limits (`0` disables a bucket) |
+| `GITHUB_OFFLOAD_TOKEN` | _(empty)_ | GitHub token with read/write Contents on the storage repo (fine-grained PAT or classic `repo` scope) |
+| `GITHUB_OFFLOAD_REPO` | _(empty)_ | Private storage repo in `owner/name` form |
+| `GITHUB_OFFLOAD_PASSPHRASE` | _(empty)_ | Passphrase for client-side encryption (scrypt + AES-256-GCM) |
+| `GITHUB_OFFLOAD_CHUNK_BYTES` | `2000000000` | Plaintext bytes per chunk, clamped to `<= 2147482624` (2 GiB minus 1 KiB) |
+| `GITHUB_OFFLOAD_API_URL` | `https://api.github.com` | GitHub REST API base (override for tests/GitHub Enterprise) |
+| `GITHUB_OFFLOAD_UPLOADS_URL` | `https://uploads.github.com` | GitHub uploads base (override for tests/GitHub Enterprise) |
 
 Auto cache cap formula: `min(50 GiB, max(2 GiB, freeDiskBytes + existingCacheBytes - 12 GiB))`.
 
@@ -75,6 +81,48 @@ When `ACCESS_TOKEN` is set, the app uses a login page + signed session cookie:
 - Open mode: when `ACCESS_TOKEN` is unset (loopback dev), no login is required and every route is open as before (`/api/auth/session` reports `{ authenticated: true, authRequired: false }`).
 
 Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and HSTS over HTTPS.
+
+## GitHub offload (encrypted chunks on GitHub Releases)
+
+Completed cache files can be moved off the box into a private GitHub repo as encrypted ~2 GB assets and restored later. GitHub Releases are used as the store: each release asset can be up to 2 GiB (plain git files cap at 100 MB and LFS has a separate quota), so a file is split into chunks and uploaded as release assets.
+
+### Configure
+
+1. Create a **private** GitHub repository to hold the encrypted files (for example `your-user/magnet-offload`).
+2. Create a token with read/write access to that repo: a fine-grained PAT scoped to the repo with **Contents: Read and write**, or a classic PAT with the `repo` scope.
+3. Set the environment variables (server-side only; values are never returned by the API or logged):
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `GITHUB_OFFLOAD_TOKEN` | _(empty)_ | GitHub token with read/write Contents on the storage repo |
+| `GITHUB_OFFLOAD_REPO` | _(empty)_ | Storage repo in `owner/name` form (must be private) |
+| `GITHUB_OFFLOAD_PASSPHRASE` | _(empty)_ | Passphrase for client-side encryption; losing it makes offloaded files unrecoverable |
+| `GITHUB_OFFLOAD_CHUNK_BYTES` | `2000000000` | Plaintext bytes per chunk, clamped to `<= 2147482624` (2 GiB minus 1 KiB) |
+| `GITHUB_OFFLOAD_API_URL` | `https://api.github.com` | GitHub REST API base (override for tests/GitHub Enterprise) |
+| `GITHUB_OFFLOAD_UPLOADS_URL` | `https://uploads.github.com` | GitHub uploads base (override for tests/GitHub Enterprise) |
+
+Offload is enabled only when token, repo and passphrase are all set. `GET /api/github/status` returns `{ configured, repo, chunkBytes, maxChunkBytes, reason }`; `reason` names missing variables and never contains values.
+
+### How the button/API works
+
+- **Offload**: `POST /api/github/offload { "id": "<cache/job id>" }` (or `POST /api/github/offload-all {}` to queue every ready local entry, or the UI button). A single background queue processes one file at a time:
+  1. Creates a release tagged `offload-<id>-<epochMs>`, named `offload <id>`, with body `{"fmOffload":1,"id":"<id>","chunks":N}`.
+  2. Streams each chunk through `fs.createReadStream -> AES-256-GCM` (no full-file buffer) and uploads `chunk-0000.enc`, `chunk-0001.enc`, ... sequentially with an explicit `Content-Length`.
+  3. Uploads `manifest.enc` last with the plaintext SHA-256, per-chunk checksums, salt and chunk metadata.
+  4. Verifies each stored asset size, deletes the local cached file and marks the entry `offloaded` (local size 0, excluded from `usedBytes`, never evicted or purged).
+- **Restore**: `POST /api/github/restore { "id": "<id>" }` downloads the manifest, verifies each chunk's ciphertext SHA-256, decrypts and streams into a `.part` file, verifies the full plaintext SHA-256, renames it into place and clears the offload record. The remote release stays.
+- While an entry is offloaded, `GET /dl/:id` returns `409 {"error":"File is stored on GitHub - restore it first","code":"OFFLOADED"}`.
+- `DELETE /api/cache/:id` and `DELETE /api/jobs/:id` drop the record and best-effort delete the remote release; `POST /api/cache/purge` and LRU eviction skip offloaded entries.
+- Offload state (`queued` / `uploading` / `offloaded` / `restoring` / `error` with progress, bytes, chunk index/count, release tag/URL) is attached to `GET /api/jobs`, `GET /api/jobs/:id`, `GET /api/cache` entries and SSE `/api/events` snapshots, and persists across restarts.
+- Failures keep the local file (upload) or the remote record (restore) and record a readable, secret-redacted `error`; partial releases from failed uploads are deleted best-effort.
+
+### Format and limits
+
+- Chunk asset: `FMOFF1` (6) | version 1 (1) | chunkIndex u32 BE | chunkCount u32 BE | IV (12) | AES-256-GCM ciphertext | tag (16). AAD: `fm-offload:v1:<id>:<chunkIndex>:<chunkCount>`.
+- Manifest asset: `FMMAN1` (6) | version 1 (1) | salt (16) | IV (12) | ciphertext | tag (16). AAD: `fm-offload:v1:<id>:manifest`. Key: `scrypt(passphrase, salt, 32)` with a per-file random 16-byte salt (stored in the manifest header so the manifest can be decrypted before its plaintext is known).
+- GitHub caps each release asset at 2 GiB (2,147,483,648 bytes) and has no resumable upload API, so chunks are capped at `2147482624` plaintext bytes (2 GiB minus 1 KiB) to leave room for the 43-byte chunk header/tag overhead. A failed chunk upload fails the whole file offload (partial release deleted, local file kept); retry the offload to start again.
+- `Authorization: Bearer <token>` is sent to the GitHub API/upload hosts with `Accept: application/vnd.github+json` and `X-GitHub-Api-Version: 2022-11-28`, and is never forwarded across host redirects (asset downloads follow GitHub's 302 to a signed URL without auth).
+- Offloads and restores run one file at a time. Interrupted `queued`/`uploading` records become `error` after a restart (local file kept); an interrupted `restoring` record reverts to `offloaded`.
 
 ## API Endpoints
 
@@ -99,14 +147,19 @@ Security headers include CSP, `X-Frame-Options: DENY`, `Permissions-Policy`, and
 - `GET /api/cache`
 - `DELETE /api/cache/:id`
 - `POST /api/cache/purge`
-- `GET` / `HEAD` `/dl/:id` and `/dl/:id/:filename` (`?download=1` for attachment) — public, no token/cookie required
+- `GET /api/github/status` → `{ configured, repo, chunkBytes, maxChunkBytes, reason }`
+- `POST /api/github/offload` (`{ id }`) → `202 { ok: true, offload }` (`400` invalid id/not configured, `404` unknown id, `409` job not ready or already queued/uploading/offloaded/restoring)
+- `POST /api/github/offload-all` (`{}`) → `202 { ok: true, queued: [ids] }`
+- `POST /api/github/restore` (`{ id }`) → `202 { ok: true, offload }` (`400`/`404`/`409` as above)
+- `GET` / `HEAD` `/dl/:id` and `/dl/:id/:filename` (`?download=1` for attachment) — public, no token/cookie required; `409 { error, code: "OFFLOADED" }` for an offloaded entry with no local file
 
 ## Architecture
 
 - [`server/config.js`](server/config.js) — Environment loading, disk-space detection (`statfsSync` + `df -Pk` fallback), cache cap math.
 - [`server/torrent-parser.js`](server/torrent-parser.js) — Hex/base32 infoHash validation, magnet builder/parser, torrent & direct-URL stream normalization/sorting, job IDs (`<infoHash>-<fileIdx|auto>` and `d-<sha256>`), SSRF-safe direct URL validation, safe filenames, MIME map.
 - [`server/providers.js`](server/providers.js) — Parallel stream provider registry (Torrentio, Comet, HDHub, DesiFlix) with per-provider base URL config and merge/dedupe.
-- [`server/cache.js`](server/cache.js) — Atomic persistent JSON index (`cache-meta.json`), incremental allocated-byte accounting, LRU eviction, orphan cleanup, 30s maintenance sweep.
+- [`server/cache.js`](server/cache.js) — Atomic persistent JSON index (`cache-meta.json`), incremental allocated-byte accounting, LRU eviction, orphan cleanup, 30s maintenance sweep, offload-record persistence and eviction/purge exemptions.
+- [`server/github-offload.js`](server/github-offload.js) — GitHub Releases offload/restore engine: chunk planning, streaming AES-256-GCM chunk/manifest encryption, GitHub API/upload/download HTTP client (redirect-safe auth, long upload timeouts), sequential background queue, cache/job state updates.
 - [`server/upstream.js`](server/upstream.js) — TTL-cached Cinemeta catalog/meta client and parallel multi-provider stream client (Torrentio, Comet, HDHub, DesiFlix) that tolerates individual provider failures.
 - [`server/leecher.js`](server/leecher.js) — Per-job isolated WebTorrent 3 client/torrent lifecycle, direct-URL download intake into cache, metadata/stall timeouts, cap admission, job deduplication, single-file selection, progressive & disk-backed HTTP Range streaming, stream limits, graceful shutdown.
 - [`server/stremio.js`](server/stremio.js) — Stremio addon protocol routes (manifest, stream, catalog, meta, play) with CORS and token-scoped paths.
