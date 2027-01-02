@@ -2540,6 +2540,212 @@ html:not(.auth-boot) .auth-boot-veil {
 }
 
 /* ==========================================================================
+   GitHub Offload
+   ========================================================================== */
+
+.cache-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.github-offload-note {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.github-offload-note.is-warning {
+  color: #fcd34d;
+}
+
+.offload-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-secondary);
+}
+
+.offload-badge::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.offload-badge.is-offloaded {
+  background: var(--sky-soft);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.32);
+}
+
+.offload-badge.is-active {
+  background: var(--violet-soft);
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.32);
+}
+
+.offload-badge.is-error {
+  background: var(--rose-soft);
+  color: #fda4af;
+  border-color: rgba(244, 63, 94, 0.32);
+}
+
+.job-card.is-offloaded {
+  border-color: rgba(56, 189, 248, 0.26);
+}
+
+.job-offload-btn {
+  gap: 7px;
+}
+
+.job-offload-btn.is-disabled,
+.btn.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.job-offload-btn.is-disabled:hover,
+.btn.is-disabled:hover {
+  transform: none;
+  filter: none;
+}
+
+.job-offload-btn .job-offload-spinner,
+#offloadAllBtn .job-offload-spinner {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
+.job-offload-release {
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.28);
+  background: var(--sky-soft);
+}
+
+.job-offload-release:hover:not(:disabled) {
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.22);
+}
+
+.job-offload-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-offload-progress .progress-track {
+  height: 6px;
+}
+
+.job-offload-error {
+  margin: 0;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--rose-soft);
+  border: 1px solid rgba(244, 63, 94, 0.25);
+  color: #fecdd3;
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.btn.is-offload-blocked {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn.is-offload-blocked:hover {
+  transform: none;
+}
+
+.btn-secondary.is-offload-blocked:hover {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: var(--border-strong);
+}
+
+.stream-card.is-offloaded {
+  border-color: rgba(56, 189, 248, 0.34);
+  background: rgba(56, 189, 248, 0.04);
+}
+
+.stream-inline-status.is-offloaded {
+  color: #7dd3fc;
+}
+
+.cache-item-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cache-item-name-row .cache-item-name {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.cache-item-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  font-size: 10px;
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast-action {
+  flex-shrink: 0;
+  align-self: center;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.toast-action:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.job-actions .btn:focus-visible,
+.cache-card-actions .btn:focus-visible,
+.toast-action:focus-visible {
+  outline: 2px solid var(--amber-bright);
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+  .cache-card-actions {
+    width: 100%;
+  }
+
+  .cache-card-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+
+/* ==========================================================================
    Responsive Breakpoints
    ========================================================================== */
 
