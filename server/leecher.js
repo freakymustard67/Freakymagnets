@@ -348,6 +348,10 @@ export class LeecherManager {
     const prefix = baseUrl ? baseUrl.replace(/\/+$/, '') : '';
     const directUrl = `${prefix}/dl/${job.id}/${encodedName}`;
     const downloadUrl = `${directUrl}?download=1`;
+    const offload = sanitizeOffloadRecord(this.cache.getEntry(job.id)?.offload);
+    const offloadedTotal = offload?.state === 'offloaded' && offload.totalBytes > 0
+      ? Math.max(0, Math.floor(offload.totalBytes))
+      : 0;
 
     return {
       id: job.id,
@@ -364,12 +368,8 @@ export class LeecherManager {
       poster: job.poster,
       status: job.status,
       progress: Number((job.progress || 0).toFixed(4)),
-      downloadedBytes: job.offload?.state === 'offloaded' && job.offload.totalBytes > 0
-        ? Math.max(0, Math.floor(job.offload.totalBytes))
-        : Math.max(0, Math.floor(job.downloadedBytes || 0)),
-      totalBytes: job.offload?.state === 'offloaded' && job.offload.totalBytes > 0
-        ? Math.max(0, Math.floor(job.offload.totalBytes))
-        : Math.max(0, Math.floor(job.totalBytes || 0)),
+      downloadedBytes: offloadedTotal || Math.max(0, Math.floor(job.downloadedBytes || 0)),
+      totalBytes: offloadedTotal || Math.max(0, Math.floor(job.totalBytes || 0)),
       downloadSpeed: Math.max(0, Math.floor(job.downloadSpeed || 0)),
       uploadSpeed: Math.max(0, Math.floor(job.uploadSpeed || 0)),
       peers: Math.max(0, Math.floor(job.peers || 0)),
@@ -382,7 +382,7 @@ export class LeecherManager {
       lastAccessedAt: job.lastAccessedAt,
       directUrl,
       downloadUrl,
-      offload: sanitizeOffloadRecord(this.cache.getEntry(job.id)?.offload),
+      offload,
     };
   }
 

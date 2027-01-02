@@ -23,7 +23,7 @@ test('custom player module is wired into the SPA and loads hls.js lazily', () =>
   assert.match(player, /HLS_SCRIPT_PATH = '\/vendor\/hls\.min\.js'/);
   assert.match(player, /export function canPlayHlsStreams/);
   assert.match(player, /export function createPlayer/);
-  assert.match(read('public/app.js'), /from '\.\/player\.js'/);
+  assert.match(read('public/app.js'), /from '\.\/player\.js(?:\?v=[^']+)?'/);
   const html = read('public/index.html');
   assert.match(html, /href="\/player\.css/);
   assert.match(html, /<video id="playerVideo" class="player-video" playsinline preload="metadata"><\/video>/);

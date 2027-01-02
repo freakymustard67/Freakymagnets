@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102e';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,7 +8,7 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js';
+} from './offload.js?v=20270102e';
 
 const GENRES = [
   'All',

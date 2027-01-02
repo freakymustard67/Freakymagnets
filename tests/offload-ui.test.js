@@ -345,7 +345,7 @@ describe('GitHub offload frontend wiring', () => {
   });
 
   it('wires the GitHub offload endpoints and states in app.js', () => {
-    assert.match(appJs, /from '\.\/offload\.js'/);
+    assert.match(appJs, /from '\.\/offload\.js(?:\?v=[^']+)?'/);
     for (const endpoint of [
       '/api/github/status',
       '/api/github/offload-all',
