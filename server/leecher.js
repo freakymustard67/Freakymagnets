@@ -19,7 +19,7 @@ import {
   safeEncodeURIComponent,
   safeFilename,
 } from './torrent-parser.js';
-import { isPathInside } from './cache.js';
+import { isPathInside, sanitizeOffloadRecord } from './cache.js';
 import { downloadHlsStream } from './hls-downloader.js';
 
 function parseByteRange(rangeHeader, totalSize) {
@@ -180,6 +180,15 @@ export class LeecherManager {
       }
 
       if (entry.status === 'ready') {
+        const offloadState = entry.offload?.state;
+        if (offloadState === 'offloaded' || offloadState === 'restoring') {
+          this.jobs.set(entry.id, this._restoredJob(entry, magnet, {
+            filename: entry.filename || entry.id,
+            downloadedBytes: 0,
+            totalBytes: 0,
+          }));
+          continue;
+        }
         const filePath = this.cache.resolveEntryFile(entry);
         if (!filePath || !fs.existsSync(filePath)) continue;
         let size = entry.sizeBytes;
@@ -369,7 +378,27 @@ export class LeecherManager {
       lastAccessedAt: job.lastAccessedAt,
       directUrl,
       downloadUrl,
+      offload: sanitizeOffloadRecord(this.cache.getEntry(job.id)?.offload),
     };
+  }
+
+  onEntryOffloaded(id) {
+    const job = this.jobs.get(id);
+    if (!job) return;
+    job.downloadedBytes = 0;
+    job.totalBytes = 0;
+  }
+
+  onEntryRestored(id, sizeBytes) {
+    const job = this.jobs.get(id);
+    const size = Math.max(0, Math.floor(Number(sizeBytes) || 0));
+    if (!job) return;
+    job.status = 'ready';
+    job.progress = 1;
+    job.error = null;
+    job.downloadedBytes = size;
+    job.totalBytes = size;
+    job.lastAccessedAt = Date.now();
   }
 
   listJobs(baseUrl = '') {
@@ -1776,6 +1805,15 @@ export class LeecherManager {
     // 1. Prefer serving directly from completed file on disk
     const diskPath = this.cache.resolveEntryFile(job?.relativeFilePath ? { id, relativeFilePath: job.relativeFilePath } : cacheEntry);
     const diskReady = status === 'ready' && diskPath && fs.existsSync(diskPath);
+
+    const offloadState = cacheEntry?.offload?.state;
+    if (!diskReady && (offloadState === 'offloaded' || offloadState === 'restoring')) {
+      res.status(409).json({
+        error: 'File is stored on GitHub - restore it first',
+        code: 'OFFLOADED',
+      });
+      return;
+    }
 
     if (diskReady) {
       const stat = fs.statSync(diskPath);
