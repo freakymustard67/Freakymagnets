@@ -1,4 +1,4 @@
-import { parseStreamEntry, sortStreams } from './torrent-parser.js';
+import { hlsJobIdFor, parseStreamEntry, sortStreams } from './torrent-parser.js';
 import { buildProviders, mergeProviderStreams, providerStreamUrl } from './providers.js';
 import { DEFAULT_HDPLAY4U_SALT, fetchHdplay4uStreams } from './hdplay4u.js';
 
@@ -52,6 +52,36 @@ function mapUpstreamHttpStatus(status) {
   if (status === 404) return 404;
   if (status === 429) return 503;
   return 502;
+}
+
+function upgradeDirectHlsStream(stream, signer) {
+  if (!signer || stream.kind !== 'direct' || !stream.url) return stream;
+  let pathname;
+  try {
+    pathname = new URL(stream.url).pathname;
+  } catch {
+    return stream;
+  }
+  if (!/\.m3u8$/i.test(pathname)) return stream;
+  let proxyUrl;
+  try {
+    const token = signer.sign({ url: stream.url });
+    proxyUrl = `/hls/master.m3u8?t=${encodeURIComponent(token)}`;
+  } catch {
+    return stream;
+  }
+  return {
+    ...stream,
+    kind: 'hls',
+    category: 'hls',
+    isHls: true,
+    format: 'hls',
+    sourceUrl: stream.url,
+    proxyUrl,
+    url: proxyUrl,
+    jobId: hlsJobIdFor(stream.url),
+    sizeLabel: stream.sizeLabel || 'HLS',
+  };
 }
 
 export class UpstreamClient {
@@ -324,7 +354,8 @@ export class UpstreamClient {
           providerId: provider.id,
           providerLabel: provider.label,
         }))
-        .filter(Boolean);
+        .filter(Boolean)
+        .map((stream) => upgradeDirectHlsStream(stream, this.hlsSigner));
       return { provider, streams };
     }));
 

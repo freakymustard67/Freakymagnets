@@ -19,6 +19,7 @@ import {
   streamSourceTier,
 } from '../server/torrent-parser.js';
 import { UpstreamClient } from '../server/upstream.js';
+import { createHlsSigner } from '../server/hls-proxy.js';
 import { createApp } from '../server/index.js';
 import { loadConfig } from '../server/config.js';
 
@@ -311,6 +312,51 @@ describe('UpstreamClient parallel providers', () => {
     assert.equal(byProvider.get('DesiFlix').url, 'https://cdn.desiflix.test/stream/dune-720p.mp4');
     // Direct 1080p entries sort above torrent 1080p only by size tie-break; 4K first
     assert.equal(result.streams[0].quality, '4K');
+  });
+
+  it('signs direct .m3u8 provider streams through the HLS proxy', async () => {
+    const signer = createHlsSigner('hdhub-hls');
+    const sourceUrl = 'https://cdn.hdhub.test/hls/dune/master.m3u8';
+    const directUrl = 'https://cdn.hdhub.test/files/dune-720p.mkv';
+    const client = new UpstreamClient({
+      cinemetaBaseUrl: 'https://cinemeta.test',
+      hdhubBaseUrl: HDHUB_BASE,
+      hlsSigner: signer,
+      fetchImpl: async (url) => {
+        if (String(url) === `${HDHUB_BASE}/stream/movie/tt0133093.json`) {
+          return jsonResponse({
+            streams: [
+              {
+                name: 'HDHub\n1080p',
+                title: 'Dune.2024.1080p.HDHub.m3u8',
+                url: sourceUrl,
+              },
+              {
+                name: 'HDHub\n720p',
+                title: 'Dune.2024.720p.HDHub.mkv',
+                url: directUrl,
+              },
+            ],
+          });
+        }
+        return jsonResponse({ streams: [] });
+      },
+    });
+
+    const result = await client.fetchStreams({ type: 'movie', id: 'tt0133093' });
+    const hdhub = result.streams.filter((s) => s.providerLabel === 'HDHub');
+    const hls = hdhub.find((s) => s.kind === 'hls');
+    assert.ok(hls, 'm3u8 stream classified as hls');
+    assert.equal(hls.category, 'hls');
+    assert.equal(hls.sourceUrl, sourceUrl);
+    assert.equal(hls.url, hls.proxyUrl);
+    assert.ok(hls.proxyUrl.startsWith('/hls/master.m3u8?t='));
+    const token = decodeURIComponent(hls.proxyUrl.split('t=')[1]);
+    assert.equal(signer.verify(token).url, sourceUrl);
+
+    const direct = hdhub.find((s) => s.kind === 'direct');
+    assert.ok(direct, 'non-m3u8 stream stays direct');
+    assert.equal(direct.url, directUrl);
   });
 
   it('tolerates one or more providers failing and warns', async () => {

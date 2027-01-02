@@ -87,6 +87,20 @@ function makeProxyHref(targetUrl, baseUrl, { signer, proxyPath, referer, origin 
  * child playlist, audio track, subtitle, key, init map, and media segment
  * routes back through the signed proxy endpoint.
  */
+const AUDIO_CODEC_RE = /^(?:mp4a|ac-3|ec-3|ac-4|opus|vorbis|flac|alac|mp3|dts[cehl]?|mha[12]|mhm1|ulaw|alaw)\b/i;
+const SNIFF_BYTES = 16;
+
+function ensureStreamInfAudioCodec(line) {
+  if (!/^#EXT-X-STREAM-INF:/i.test(line)) return line;
+  if (!/\bAUDIO="[^"]*"/.test(line)) return line;
+  const match = /\bCODECS="([^"]*)"/.exec(line);
+  if (!match) return line;
+  const codecs = match[1].split(',').map((c) => c.trim()).filter(Boolean);
+  if (codecs.some((c) => AUDIO_CODEC_RE.test(c))) return line;
+  const updated = `${match[1]},mp4a.40.2`;
+  return line.replace(match[0], `CODECS="${updated}"`);
+}
+
 export function rewriteM3u8(text, baseUrl, {
   signer,
   proxyPath = '/hls/proxy',
@@ -98,7 +112,8 @@ export function rewriteM3u8(text, baseUrl, {
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.startsWith('#')) {
-      return line.replace(/URI="([^"]+)"/g, (full, rawUri) => {
+      const withCodec = trimmed.startsWith('#EXT-X-STREAM-INF') ? ensureStreamInfAudioCodec(line) : line;
+      return withCodec.replace(/URI="([^"]+)"/g, (full, rawUri) => {
         const next = makeProxyHref(rawUri, baseUrl, { signer, proxyPath, referer, origin });
         return next ? `URI="${next}"` : full;
       });
@@ -140,6 +155,26 @@ function isLikelyPlaylist(buf) {
   if (buf.length < 7) return false;
   const head = buf.subarray(0, 32).toString('utf8').replace(/^\uFEFF/, '').trimStart();
   return head.startsWith('#EXTM3U');
+}
+
+function readAtLeast(reader, minBytes, onChunk) {
+  const chunks = [];
+  let total = 0;
+  let done = false;
+  return (async () => {
+    while (total < minBytes) {
+      const result = await reader.read();
+      if (result.done) {
+        done = true;
+        break;
+      }
+      const chunk = Buffer.from(result.value);
+      chunks.push(chunk);
+      total += chunk.length;
+      if (onChunk) onChunk();
+    }
+    return { chunks, total, done };
+  })();
 }
 
 function isAntiHotlinkRedirect(fromUrl, toUrl) {
@@ -320,23 +355,25 @@ export function registerHlsProxyRoutes(app, {
       }
 
       const reader = upstreamRes.body.getReader();
-      const firstResult = await reader.read();
-      if (firstResult.done) {
+      const initial = await readAtLeast(reader, SNIFF_BYTES, armIdle);
+      const { chunks: initialChunks, total: initialLength } = initial;
+      const streamDone = initial.done;
+      if (initialChunks.length === 0) {
         clearIdle();
         clearTimeout(hardTimer);
         req.off('close', onClose);
+        reader.releaseLock();
         res.status(upstreamRes.status);
         res.setHeader('Content-Type', sniffContentType(Buffer.alloc(0), upstreamType));
         res.end();
         return;
       }
-      armIdle();
-      const firstChunk = Buffer.from(firstResult.value);
+      const initialBuf = Buffer.concat(initialChunks, initialLength);
 
-      if (isLikelyPlaylist(firstChunk)) {
-        const chunks = [firstChunk];
-        let total = firstChunk.length;
-        while (total <= MAX_PLAYLIST_BYTES) {
+      if (isLikelyPlaylist(initialBuf)) {
+        const chunks = [...initialChunks];
+        let total = initialLength;
+        while (!streamDone && total <= MAX_PLAYLIST_BYTES) {
           const next = await reader.read();
           if (next.done) break;
           armIdle();
@@ -374,7 +411,7 @@ export function registerHlsProxyRoutes(app, {
       clearIdle();
       clearTimeout(hardTimer);
       res.status(upstreamRes.status);
-      res.setHeader('Content-Type', sniffContentType(firstChunk, upstreamType));
+      res.setHeader('Content-Type', sniffContentType(initialBuf, upstreamType));
       const contentLength = upstreamRes.headers?.get?.('content-length');
       const contentRange = upstreamRes.headers?.get?.('content-range');
       const acceptRanges = upstreamRes.headers?.get?.('accept-ranges');
@@ -385,11 +422,13 @@ export function registerHlsProxyRoutes(app, {
 
       const nodeStream = Readable.from((async function* streamChunks() {
         try {
-          yield firstChunk;
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            yield Buffer.from(value);
+          for (const chunk of initialChunks) yield chunk;
+          if (!streamDone) {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              yield Buffer.from(value);
+            }
           }
         } finally {
           reader.releaseLock();

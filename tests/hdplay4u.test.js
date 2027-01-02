@@ -16,7 +16,8 @@ import {
   solvePowNonce,
   unsealHtml,
 } from '../server/hdplay4u.js';
-import { createHlsSigner, rewriteM3u8 } from '../server/hls-proxy.js';
+import { createHlsSigner, registerHlsProxyRoutes, rewriteM3u8 } from '../server/hls-proxy.js';
+import express from 'express';
 import { buildProviders, mergeProviderStreams } from '../server/providers.js';
 import { UpstreamClient } from '../server/upstream.js';
 import { loadConfig } from '../server/config.js';
@@ -255,6 +256,29 @@ describe('hls proxy', () => {
     assert.equal(signer.verify(varTok).url, 'https://cdn.example.test/range/720p.html');
   });
 
+  it('adds an AAC audio codec to AUDIO stream-inf lines whose CODECS lack one', () => {
+    const signer = createHlsSigner('secret-key');
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO="a",CODECS="avc1.640029"',
+      'video.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1200,AUDIO="a",CODECS="avc1.640029,mp4a.40.2"',
+      'video2.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1400,AUDIO="a",CODECS="avc1.640029,ac-3"',
+      'video3.m3u8',
+      '#EXT-X-STREAM-INF:BANDWIDTH=1600,CODECS="avc1.640029"',
+      'video4.m3u8',
+    ].join('\n');
+
+    const lines = rewriteM3u8(master, 'https://cdn.example.test/range/master.m3u8', { signer }).split('\n');
+    assert.match(lines[1], /CODECS="avc1\.640029,mp4a\.40\.2"/);
+    assert.match(lines[3], /CODECS="avc1\.640029,mp4a\.40\.2"/);
+    assert.equal((lines[3].match(/mp4a\.40\.2/g) || []).length, 1);
+    assert.match(lines[5], /CODECS="avc1\.640029,ac-3"/);
+    assert.match(lines[7], /CODECS="avc1\.640029"/);
+    assert.doesNotMatch(lines[7], /mp4a/);
+  });
+
   it('serves rewritten HLS manifests, MPEG-TS segments with proper MIME, and blocks anti-hotlink redirects', async () => {
     const tmpDir = makeTempDir();
     const tsPayload = Buffer.alloc(376, 0x11);
@@ -380,6 +404,73 @@ describe('hls proxy', () => {
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('HLS proxy content sniffing', () => {
+  function chunkedResponse(payload, chunkSize, headers = {}) {
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf8');
+    const pieces = [];
+    for (let offset = 0; offset < buf.length; offset += chunkSize) {
+      pieces.push(new Uint8Array(buf.subarray(offset, offset + chunkSize)));
+    }
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const piece of pieces) controller.enqueue(piece);
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers });
+  }
+
+  async function withProxy(fetchImpl, run) {
+    const signer = createHlsSigner('sniff-secret');
+    const app = express();
+    registerHlsProxyRoutes(app, { signer, fetchImpl });
+    const { server, baseUrl } = await startServer(app);
+    try {
+      await run({ signer, baseUrl });
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  it('detects WebVTT served in tiny initial chunks as text/vtt', async () => {
+    const vtt = 'WEBVTT\n\n00:00.000 --> 00:01.000\nHello world\n';
+    const target = 'https://cdn.test/subs/en.vtt';
+    await withProxy(
+      async (url) => {
+        assert.equal(String(url), target);
+        return chunkedResponse(vtt, 3, { 'Content-Type': 'application/octet-stream' });
+      },
+      async ({ signer, baseUrl }) => {
+        const token = signer.sign({ url: target });
+        const res = await fetch(`${baseUrl}/hls/proxy?t=${encodeURIComponent(token)}`);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('content-type'), 'text/vtt; charset=utf-8');
+        assert.equal(await res.text(), vtt);
+      },
+    );
+  });
+
+  it('detects and rewrites playlists whose initial chunk is shorter than 7 bytes', async () => {
+    const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\n/seg0.ts\n';
+    const target = 'https://cdn.test/hls/media.m3u8';
+    await withProxy(
+      async (url) => {
+        assert.equal(String(url), target);
+        return chunkedResponse(playlist, 4, { 'Content-Type': 'application/octet-stream' });
+      },
+      async ({ signer, baseUrl }) => {
+        const token = signer.sign({ url: target });
+        const res = await fetch(`${baseUrl}/hls/proxy?t=${encodeURIComponent(token)}`);
+        assert.equal(res.status, 200);
+        assert.match(res.headers.get('content-type') || '', /application\/vnd\.apple\.mpegurl/);
+        const body = await res.text();
+        assert.ok(body.includes('/hls/proxy?t='));
+      },
+    );
   });
 });
 
