@@ -9,6 +9,7 @@ import { LeecherManager } from './leecher.js';
 import { registerStremioRoutes } from './stremio.js';
 import { createHlsSigner, registerHlsProxyRoutes } from './hls-proxy.js';
 import { SseHub } from './sse.js';
+import { OffloadManager } from './github-offload.js';
 import { createRateLimitMiddleware, rateLimitKey } from './ratelimit.js';
 import { createSessionManager, sanitizeNextPath, timingSafeEqualStrings } from './session.js';
 import { isValidJobId } from './torrent-parser.js';
@@ -222,6 +223,7 @@ export function createApp({
   fetchImpl = globalThis.fetch,
   webTorrentFactory = null,
   maintenanceIntervalMs = 30_000,
+  logger = console,
 } = {}) {
   const cache = new DiskCacheManager({
     cacheDir: config.cacheDir,
@@ -264,6 +266,13 @@ export function createApp({
     webTorrentFactory,
     fetchImpl,
     ffmpegPath: config.ffmpegPath || '',
+  }).init();
+
+  const offload = new OffloadManager({
+    cache,
+    leecher,
+    config,
+    logger,
   }).init();
 
   const sseHub = new SseHub({
@@ -595,17 +604,25 @@ export function createApp({
     res.json({ job });
   });
 
-  app.delete('/api/jobs/:id', (req, res) => {
-    const id = req.params.id;
-    if (!isValidJobId(id)) {
-      res.status(400).json({ error: 'Invalid job ID' });
-      return;
+  app.delete('/api/jobs/:id', async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      if (!isValidJobId(id)) {
+        res.status(400).json({ error: 'Invalid job ID' });
+        return;
+      }
+      const record = cache.getEntry(id)?.offload || null;
+      leecher.removeJob(id);
+      if (record?.releaseTag) {
+        await offload.deleteRemoteRelease(record);
+      }
+      res.json({
+        ok: true,
+        cache: cache.getStats(),
+      });
+    } catch (err) {
+      next(err);
     }
-    leecher.removeJob(id);
-    res.json({
-      ok: true,
-      cache: cache.getStats(),
-    });
   });
 
   // SSE live updates (shared snapshot timer, capped clients, backpressure-aware)
@@ -624,17 +641,25 @@ export function createApp({
     res.json(cache.getStats({ includeEntries: true }));
   });
 
-  app.delete('/api/cache/:id', (req, res) => {
-    const id = req.params.id;
-    if (!isValidJobId(id)) {
-      res.status(400).json({ error: 'Invalid cache ID' });
-      return;
+  app.delete('/api/cache/:id', async (req, res, next) => {
+    try {
+      const id = req.params.id;
+      if (!isValidJobId(id)) {
+        res.status(400).json({ error: 'Invalid cache ID' });
+        return;
+      }
+      const record = cache.getEntry(id)?.offload || null;
+      leecher.removeJob(id);
+      if (record?.releaseTag) {
+        await offload.deleteRemoteRelease(record);
+      }
+      res.json({
+        ok: true,
+        cache: cache.getStats({ includeEntries: true }),
+      });
+    } catch (err) {
+      next(err);
     }
-    leecher.removeJob(id);
-    res.json({
-      ok: true,
-      cache: cache.getStats({ includeEntries: true }),
-    });
   });
 
   const purgeOriginGuard = (req, res, next) => {
@@ -644,6 +669,52 @@ export function createApp({
     }
     next();
   };
+
+  const sendOffloadError = (res, next, err) => {
+    if (err && Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode < 500) {
+      const body = { error: err.message };
+      if (err.code) body.code = err.code;
+      res.status(err.statusCode).json(body);
+      return;
+    }
+    next(err);
+  };
+
+  // GitHub offload endpoints (encrypted chunked upload/restore via private repo Releases)
+  app.get('/api/github/status', (_req, res) => {
+    res.json(offload.getStatus());
+  });
+
+  app.post('/api/github/offload', purgeOriginGuard, (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const record = offload.requestOffload(id);
+      res.status(202).json({ ok: true, offload: record });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/github/offload-all', purgeOriginGuard, (_req, res, next) => {
+    try {
+      const queued = offload.requestOffloadAll();
+      res.status(202).json({ ok: true, queued });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/github/restore', purgeOriginGuard, (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const record = offload.requestRestore(id);
+      res.status(202).json({ ok: true, offload: record });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
 
   app.post('/api/cache/purge', purgeOriginGuard, (_req, res) => {
     const result = cache.purge({ protectedIds: leecher.getProtectedIds() });
@@ -804,7 +875,7 @@ export function createApp({
     res.status(statusCode).json(body);
   });
 
-  return { app, cache, upstream, leecher, config, sseHub };
+  return { app, cache, upstream, leecher, config, sseHub, offload };
 }
 
 export function applyServerTimeouts(server, config = {}) {

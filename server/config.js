@@ -9,6 +9,10 @@ import { DEFAULT_SESSION_TTL_HOURS } from './session.js';
 
 export const GiB = 1024 ** 3;
 export const MiB = 1024 ** 2;
+export const GITHUB_OFFLOAD_DEFAULT_CHUNK_BYTES = 2_000_000_000;
+export const GITHUB_OFFLOAD_MAX_CHUNK_BYTES = 2147483648 - 1024;
+export const GITHUB_OFFLOAD_DEFAULT_API_URL = 'https://api.github.com';
+export const GITHUB_OFFLOAD_DEFAULT_UPLOADS_URL = 'https://uploads.github.com';
 
 const MIN_CAP_BYTES = 2 * GiB;
 const MAX_AUTO_CAP_BYTES = 50 * GiB;
@@ -224,6 +228,16 @@ function stripTrailingSlash(url) {
   return String(url || '').trim().replace(/\/+$/, '');
 }
 
+export function clampGithubOffloadChunkBytes(value) {
+  const parsed = parseIntOrDefault(value, GITHUB_OFFLOAD_DEFAULT_CHUNK_BYTES);
+  if (!Number.isFinite(parsed) || parsed <= 0) return GITHUB_OFFLOAD_DEFAULT_CHUNK_BYTES;
+  return Math.min(parsed, GITHUB_OFFLOAD_MAX_CHUNK_BYTES);
+}
+
+export function normalizeGithubOffloadRepo(value) {
+  return String(value || '').trim().replace(/^\/+|\/+$/g, '');
+}
+
 export function isLoopbackHost(host) {
   const value = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!value) return false;
@@ -323,6 +337,14 @@ export function loadConfig(env = process.env, { skipDotEnv = false } = {}) {
     cacheCapExplicit: capInfo.isExplicit,
     cacheAutoEvict: env.CACHE_AUTO_EVICT === '1' || String(env.CACHE_AUTO_EVICT || '').toLowerCase() === 'true',
     diskSource: disk.source,
+
+    githubOffloadToken: String(env.GITHUB_OFFLOAD_TOKEN || '').trim(),
+    githubOffloadRepo: normalizeGithubOffloadRepo(env.GITHUB_OFFLOAD_REPO),
+    githubOffloadPassphrase: String(env.GITHUB_OFFLOAD_PASSPHRASE || ''),
+    githubOffloadChunkBytes: clampGithubOffloadChunkBytes(env.GITHUB_OFFLOAD_CHUNK_BYTES),
+    githubOffloadMaxChunkBytes: GITHUB_OFFLOAD_MAX_CHUNK_BYTES,
+    githubOffloadApiUrl: stripTrailingSlash(env.GITHUB_OFFLOAD_API_URL || GITHUB_OFFLOAD_DEFAULT_API_URL),
+    githubOffloadUploadsUrl: stripTrailingSlash(env.GITHUB_OFFLOAD_UPLOADS_URL || GITHUB_OFFLOAD_DEFAULT_UPLOADS_URL),
 
     torrentioBaseUrl: stripTrailingSlash(env.TORRENTIO_BASE_URL || 'https://torrentio.strem.fun'),
     torrentioConfig: String(env.TORRENTIO_CONFIG || '').trim().replace(/^\/+|\/+$/g, ''),

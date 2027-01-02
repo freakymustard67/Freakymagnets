@@ -9,6 +9,44 @@ const MAINTENANCE_INTERVAL_MS = 30_000;
 const SAVE_RETRY_INITIAL_MS = 1_000;
 const SAVE_RETRY_MAX_MS = 60_000;
 
+export const OFFLOAD_STATES = ['queued', 'uploading', 'offloaded', 'restoring', 'error'];
+
+function toNonNegativeInt(value, fallback = 0) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.floor(parsed));
+}
+
+/**
+ * Normalize a persisted offload record to the public 11-field shape.
+ */
+export function sanitizeOffloadRecord(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (!OFFLOAD_STATES.includes(value.state)) return null;
+  const progress = Number(value.progress);
+  return {
+    state: value.state,
+    progress: Number.isFinite(progress) ? Math.min(1, Math.max(0, progress)) : 0,
+    uploadedBytes: toNonNegativeInt(value.uploadedBytes),
+    totalBytes: toNonNegativeInt(value.totalBytes),
+    chunkIndex: toNonNegativeInt(value.chunkIndex),
+    chunkCount: toNonNegativeInt(value.chunkCount),
+    releaseTag: typeof value.releaseTag === 'string' && value.releaseTag ? value.releaseTag : null,
+    releaseUrl: typeof value.releaseUrl === 'string' && value.releaseUrl ? value.releaseUrl : null,
+    error: typeof value.error === 'string' && value.error ? value.error : null,
+    updatedAt: toNonNegativeInt(value.updatedAt),
+  };
+}
+
+/**
+ * Entries with an active or completed offload record are locked against
+ * LRU eviction, purge, and missing-file maintenance pruning.
+ */
+export function isOffloadLocked(entry) {
+  const state = entry?.offload?.state;
+  return state === 'offloaded' || state === 'restoring' || state === 'queued' || state === 'uploading';
+}
+
 /**
  * Check that `candidatePath` resides strictly inside `rootDir`.
  */
@@ -155,6 +193,7 @@ export class DiskCacheManager {
         error: null,
         createdAt: now,
         lastAccessedAt: now,
+        offload: null,
       });
     }
     if (this.entries.size > 0) {
@@ -229,6 +268,7 @@ export class DiskCacheManager {
         error: typeof item.error === 'string' && item.error ? item.error : null,
         createdAt: item.createdAt || Date.now(),
         lastAccessedAt: item.lastAccessedAt || item.createdAt || Date.now(),
+        offload: sanitizeOffloadRecord(item.offload),
       });
     }
     return { corrupted: false };
@@ -275,6 +315,7 @@ export class DiskCacheManager {
 
     // Remove metadata entries whose backing directory is missing if they were marked ready
     for (const [id, entry] of this.entries.entries()) {
+      if (isOffloadLocked(entry)) continue;
       const entryDir = this.resolveEntryDir(id);
       if (!entryDir || !fs.existsSync(entryDir)) {
         this.entries.delete(id);
@@ -294,6 +335,11 @@ export class DiskCacheManager {
 
   _reconcileDiskSizes() {
     for (const entry of this.entries.values()) {
+      const offloadState = entry.offload?.state;
+      if (offloadState === 'offloaded' || offloadState === 'restoring') {
+        entry.sizeBytes = 0;
+        continue;
+      }
       const entryDir = this.resolveEntryDir(entry.id);
       if (!entryDir) continue;
       entry.sizeBytes = measureAllocatedDirBytes(entryDir, { ignoreMeta: false });
@@ -375,6 +421,9 @@ export class DiskCacheManager {
         : (existing?.error ?? null),
       createdAt: existing?.createdAt ?? data.createdAt ?? now,
       lastAccessedAt: data.lastAccessedAt ?? existing?.lastAccessedAt ?? now,
+      offload: data.offload !== undefined
+        ? sanitizeOffloadRecord(data.offload)
+        : (existing?.offload ?? null),
     };
 
     this.entries.set(entry.id, entry);
@@ -451,7 +500,10 @@ export class DiskCacheManager {
       autoEvict: this.autoEvict,
     };
     if (includeEntries) {
-      stats.entries = this.listEntries();
+      stats.entries = this.listEntries().map((entry) => ({
+        ...entry,
+        offload: entry.offload ? sanitizeOffloadRecord(entry.offload) : null,
+      }));
     }
     return stats;
   }
@@ -480,7 +532,7 @@ export class DiskCacheManager {
     }
 
     const candidates = [...this.entries.values()]
-      .filter((entry) => !protectedSet.has(entry.id))
+      .filter((entry) => !protectedSet.has(entry.id) && !isOffloadLocked(entry))
       .sort((a, b) => {
         // Tier 0: completed / error; Tier 1: inactive partials (resolving / downloading)
         const tierA = a.status === 'ready' || a.status === 'error' ? 0 : 1;
@@ -567,6 +619,8 @@ export class DiskCacheManager {
 
     for (const id of [...this.entries.keys()]) {
       if (protectedSet.has(id)) continue;
+      const entry = this.entries.get(id);
+      if (isOffloadLocked(entry)) continue;
       freedBytes += this.removeEntry(id, { notify: true });
       if (!this.entries.has(id)) removed.push(id);
     }
