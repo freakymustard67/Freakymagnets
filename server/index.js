@@ -440,6 +440,7 @@ export function createApp({
       authRequired: authEnabled,
       uptimeSeconds: Math.floor(process.uptime()),
       jobsCount: leecher.jobs.size,
+      poolMaintenancePaused: pool.isBusy(),
     });
   });
 
@@ -827,6 +828,25 @@ export function createApp({
     }
   });
 
+  app.post('/api/pool/move-all', purgeOriginGuard, (_req, res, next) => {
+    try {
+      const { queued, status } = pool.moveAllLocalToPool();
+      res.status(202).json({ ok: true, queued, pool: status });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
+  app.post('/api/pool/settings', purgeOriginGuard, (req, res, next) => {
+    try {
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const status = body.autoPool !== undefined ? pool.setAutoPool(Boolean(body.autoPool)) : pool.getStatus();
+      res.json({ ok: true, pool: status });
+    } catch (err) {
+      sendOffloadError(res, next, err);
+    }
+  });
+
   app.post('/api/cache/purge', purgeOriginGuard, (_req, res) => {
     const result = cache.purge({ protectedIds: leecher.getProtectedIds() });
     for (const id of result.removed) {
@@ -1002,7 +1022,7 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const { app, leecher, config, sseHub } = createApp();
+  const { app, leecher, config, sseHub, pool } = createApp();
   if (config.accessTokenGenerated) {
     console.warn(
       `[server] HOST=${config.host} is non-loopback and ACCESS_TOKEN was not set; generated an ephemeral token for this run: ${config.accessToken}`,
@@ -1022,6 +1042,10 @@ if (isMainModule()) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[server] received ${signal}, shutting down gracefully...`);
+    if (pool?.isBusy?.()) {
+      console.log('[server] active pool transfer in progress — waiting for completion before exit...');
+      await pool.waitForIdle(120_000);
+    }
     sseHub.closeAll();
     server.close();
     try {

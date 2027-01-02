@@ -336,6 +336,146 @@ export function createStorageNodeServer({
         return;
       }
 
+      const chunkMatch = /^\/node\/files\/([^/]+)\/([^/]+)\/chunks\/(\d+)$/.exec(pathname);
+      if (chunkMatch && method === 'PUT') {
+        let id;
+        let filename;
+        try {
+          id = decodeURIComponent(chunkMatch[1]);
+          filename = safeFilename(decodeURIComponent(chunkMatch[2]));
+        } catch {
+          sendJson(res, 400, { error: 'Invalid path encoding' });
+          return;
+        }
+        const offset = Number(chunkMatch[3]);
+        if (!isValidJobId(id) || !Number.isSafeInteger(offset) || offset < 0) {
+          sendJson(res, 400, { error: 'Invalid job ID or chunk offset' });
+          return;
+        }
+        const entryDir = path.resolve(resolvedDir, id);
+        if (!isPathInside(resolvedDir, entryDir)) {
+          sendJson(res, 400, { error: 'Invalid path' });
+          return;
+        }
+        const partPath = path.resolve(entryDir, `.${filename}.part`);
+        if (!isPathInside(entryDir, partPath)) {
+          sendJson(res, 400, { error: 'Invalid filename' });
+          return;
+        }
+        const contentLength = req.headers['content-length'] !== undefined
+          ? Number(req.headers['content-length'])
+          : NaN;
+        const expectedBytes = Number.isFinite(contentLength) && contentLength >= 0
+          ? Math.floor(contentLength)
+          : 0;
+        const disk = detectDiskStats(resolvedDir);
+        const usedBytes = measureDirBytes(resolvedDir);
+        let existingPartSize = 0;
+        try {
+          if (fs.existsSync(partPath)) existingPartSize = fs.statSync(partPath).size;
+        } catch {
+          // ignore
+        }
+        const projectedPartSize = Math.max(existingPartSize, offset + expectedBytes);
+        const projectedUsed = (usedBytes - existingPartSize) + projectedPartSize;
+        if (currentQuotaBytes > 0 && expectedBytes > 0 && projectedUsed > currentQuotaBytes) {
+          sendJson(res, 507, {
+            error: 'Storage node quota exceeded',
+            code: 'NODE_QUOTA_EXCEEDED',
+            usedBytes,
+            quotaBytes: currentQuotaBytes,
+          });
+          req.resume();
+          return;
+        }
+        if (expectedBytes > 0 && disk.freeDiskBytes < expectedBytes + reserveBytes) {
+          sendJson(res, 507, {
+            error: 'Storage node disk free space below reserve',
+            code: 'NODE_DISK_FULL',
+            freeDiskBytes: disk.freeDiskBytes,
+            reserveBytes,
+          });
+          req.resume();
+          return;
+        }
+        fs.mkdirSync(entryDir, { recursive: true });
+        if (offset === 0 && !fs.existsSync(partPath)) {
+          fs.closeSync(fs.openSync(partPath, 'w'));
+        }
+        const flags = fs.existsSync(partPath) ? 'r+' : 'w';
+        const fd = fs.openSync(partPath, flags);
+        let pos = offset;
+        let written = 0;
+        try {
+          for await (const chunk of req) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            let bufOff = 0;
+            while (bufOff < buf.length) {
+              const n = fs.writeSync(fd, buf, bufOff, buf.length - bufOff, pos);
+              pos += n;
+              bufOff += n;
+              written += n;
+            }
+          }
+        } finally {
+          fs.closeSync(fd);
+        }
+        if (Number.isFinite(contentLength) && contentLength >= 0 && written !== Math.floor(contentLength)) {
+          sendJson(res, 400, { error: `Incomplete chunk: got ${written} of ${contentLength} bytes` });
+          return;
+        }
+        const partSize = fs.statSync(partPath).size;
+        sendJson(res, 200, { ok: true, id, filename, offset, written, partSize });
+        return;
+      }
+
+      const commitMatch = /^\/node\/files\/([^/]+)\/([^/]+)\/commit$/.exec(pathname);
+      if (commitMatch && method === 'POST') {
+        let id;
+        let filename;
+        try {
+          id = decodeURIComponent(commitMatch[1]);
+          filename = safeFilename(decodeURIComponent(commitMatch[2]));
+        } catch {
+          sendJson(res, 400, { error: 'Invalid path encoding' });
+          return;
+        }
+        if (!isValidJobId(id)) {
+          sendJson(res, 400, { error: 'Invalid job ID' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const expectedSize = Number(body?.sizeBytes);
+        const entryDir = path.resolve(resolvedDir, id);
+        const partPath = path.resolve(entryDir, `.${filename}.part`);
+        const targetPath = path.resolve(entryDir, filename);
+        if (!isPathInside(resolvedDir, entryDir) || !isPathInside(entryDir, partPath) || !isPathInside(entryDir, targetPath)) {
+          sendJson(res, 400, { error: 'Invalid path' });
+          return;
+        }
+        if (!fs.existsSync(partPath)) {
+          sendJson(res, 404, { error: 'No staged upload found to commit' });
+          return;
+        }
+        const st = fs.statSync(partPath);
+        if (Number.isFinite(expectedSize) && expectedSize >= 0 && st.size !== Math.floor(expectedSize)) {
+          sendJson(res, 400, { error: `Size mismatch on commit: got ${st.size}, expected ${expectedSize}` });
+          return;
+        }
+        fs.renameSync(partPath, targetPath);
+        try {
+          for (const other of fs.readdirSync(entryDir)) {
+            if (other !== filename && !other.endsWith('.tmp')) {
+              fs.rmSync(path.join(entryDir, other), { force: true });
+            }
+          }
+        } catch {
+          // ignore
+        }
+        sendJson(res, 201, { ok: true, id, filename, sizeBytes: st.size });
+        return;
+      }
+
       const fileMatch = /^\/node\/files\/([^/]+)\/([^/]+)$/.exec(pathname);
       if (fileMatch) {
         let id;

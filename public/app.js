@@ -1,6 +1,6 @@
 // Freakymagnets — Vanilla ES Module Frontend
 
-import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102g';
+import { createPlayer, canPlayHlsStreams } from './player.js?v=20270102h';
 import {
   deriveCacheOffloadBadge,
   deriveJobOffloadView,
@@ -8,8 +8,8 @@ import {
   isOffloadBlocking,
   normalizeOffload,
   offloadProgressPercent,
-} from './offload.js?v=20270102g';
-import { createPoolController } from './pool.js?v=20270102g';
+} from './offload.js?v=20270102h';
+import { createPoolController } from './pool.js?v=20270102h';
 
 const GENRES = [
   'All',
@@ -2422,9 +2422,14 @@ function patchJobCard(card, job) {
   }
   const poolBadge = card.querySelector('[data-job-pool-badge]');
   const onPoolNode = Boolean(job.storageNode?.nodeId);
+  const poolTransfer = job.poolTransfer || null;
   if (poolBadge) {
-    setHidden(poolBadge, !onPoolNode);
-    if (onPoolNode) setText(poolBadge, `On ${job.storageNode.label || job.storageNode.nodeId}`);
+    setHidden(poolBadge, !onPoolNode && !poolTransfer);
+    if (poolTransfer) {
+      setText(poolBadge, `Moving → ${poolTransfer.label} (${Math.round((poolTransfer.progress || 0) * 100)}%)`);
+    } else if (onPoolNode) {
+      setText(poolBadge, `On ${job.storageNode.label || job.storageNode.nodeId}`);
+    }
   }
   const hasPeers = Number(state.pool?.peerCount) > 0;
   const offloadState = normalizeOffload(job.offload)?.state || '';

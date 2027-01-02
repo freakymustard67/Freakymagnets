@@ -344,6 +344,12 @@ export class LeecherManager {
         protectedSet.add(id);
       }
     }
+    if (this.poolManager?.movingIds) {
+      for (const id of this.poolManager.movingIds) protectedSet.add(id);
+    }
+    if (this.poolManager?.pendingCleanupIds) {
+      for (const id of this.poolManager.pendingCleanupIds) protectedSet.add(id);
+    }
     return protectedSet;
   }
 
@@ -395,6 +401,7 @@ export class LeecherManager {
       downloadUrl,
       offload,
       storageNode,
+      poolTransfer: this.poolManager?.getTransferFor?.(job.id) || null,
     };
   }
 
@@ -580,12 +587,19 @@ export class LeecherManager {
     const deleteHint = this.cache.autoEvict ? '' : ' Delete an existing download to free space.';
 
     if (cap > 0 && result.usedBytes + reservedOthers + remaining > cap) {
-      const available = Math.max(0, cap - result.usedBytes - reservedOthers);
-      this._failJob(
-        job,
-        `File does not fit in the cache cap (${formatBytes(fileSize)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).${deleteHint}`,
-      );
-      return false;
+      const poolSummary = this.poolManager?.hasEnabledPeers?.() ? this.poolManager.getSummary() : null;
+      const fitsInPool = poolSummary && poolSummary.totalFreeBytes >= reservedOthers + remaining;
+      if (!fitsInPool) {
+        const available = poolSummary
+          ? Math.max(0, poolSummary.totalFreeBytes - reservedOthers)
+          : Math.max(0, cap - result.usedBytes - reservedOthers);
+        const effCap = poolSummary ? poolSummary.totalCapBytes : cap;
+        this._failJob(
+          job,
+          `File does not fit in the ${poolSummary ? 'pool' : 'cache'} cap (${formatBytes(fileSize)} needed, ${formatBytes(available)} available of ${formatBytes(effCap)}).${deleteHint}`,
+        );
+        return false;
+      }
     }
 
     if (result.freeDiskBytes < minFree + reservedOthers + remaining) {
@@ -717,8 +731,7 @@ export class LeecherManager {
     });
     this.cache.saveSync();
     this._notifyJobWaiters(job);
-
-    // Stop seeding after completion to preserve upload bandwidth while keeping files on disk.
+    this.poolManager?.enqueueAutoMove?.(job.id);
     // Defer destroy if an active HTTP stream is currently reading from the WebTorrent file stream.
     if ((this.torrentStreamCounts.get(job.id) || 0) > 0) {
       job.pendingDestroy = true;
@@ -1036,12 +1049,19 @@ export class LeecherManager {
     const deleteHint = this.cache.autoEvict ? '' : ' Delete an existing download to free space.';
 
     if (cap > 0 && result.usedBytes + reservedOthers + size > cap) {
-      const available = Math.max(0, cap - result.usedBytes - reservedOthers);
-      this._failJob(
-        job,
-        `File does not fit in the cache cap (${formatBytes(size)} needed, ${formatBytes(available)} available of ${formatBytes(cap)}).${deleteHint}`,
-      );
-      return false;
+      const poolSummary = this.poolManager?.hasEnabledPeers?.() ? this.poolManager.getSummary() : null;
+      const fitsInPool = poolSummary && poolSummary.totalFreeBytes >= reservedOthers + size;
+      if (!fitsInPool) {
+        const available = poolSummary
+          ? Math.max(0, poolSummary.totalFreeBytes - reservedOthers)
+          : Math.max(0, cap - result.usedBytes - reservedOthers);
+        const effCap = poolSummary ? poolSummary.totalCapBytes : cap;
+        this._failJob(
+          job,
+          `File does not fit in the ${poolSummary ? 'pool' : 'cache'} cap (${formatBytes(size)} needed, ${formatBytes(available)} available of ${formatBytes(effCap)}).${deleteHint}`,
+        );
+        return false;
+      }
     }
 
     if (result.freeDiskBytes < minFree + reservedOthers + size) {
@@ -1066,10 +1086,15 @@ export class LeecherManager {
     const cap = this.cache.capBytes;
     const minFree = this.cache.minFreeDiskBytes || 0;
     if (cap > 0 && cacheCheck.usedBytes >= cap) {
-      throw httpError(
-        507,
-        `Cache is full (${formatBytes(cacheCheck.usedBytes)} used of ${formatBytes(cap)}). Delete an existing download to free space.`,
-      );
+      const poolSummary = this.poolManager?.hasEnabledPeers?.() ? this.poolManager.getSummary() : null;
+      if (!poolSummary || poolSummary.totalFreeBytes <= 0) {
+        const effUsed = poolSummary ? poolSummary.totalUsedBytes : cacheCheck.usedBytes;
+        const effCap = poolSummary ? poolSummary.totalCapBytes : cap;
+        throw httpError(
+          507,
+          `${poolSummary ? 'Storage pool' : 'Cache'} is full (${formatBytes(effUsed)} used of ${formatBytes(effCap)}). Delete an existing download to free space.`,
+        );
+      }
     }
     if (cacheCheck.freeDiskBytes < minFree) {
       throw httpError(
@@ -1407,6 +1432,7 @@ export class LeecherManager {
       this.cache.refreshUsedBytes();
       this.cache.saveSync();
       this._notifyJobWaiters(job);
+      this.poolManager?.enqueueAutoMove?.(job.id);
     } catch (err) {
       clearIdle();
       cleanupPartial();
@@ -1682,6 +1708,7 @@ export class LeecherManager {
       this.cache.refreshUsedBytes();
       this.cache.saveSync();
       this._notifyJobWaiters(job);
+      this.poolManager?.enqueueAutoMove?.(job.id);
     } catch (err) {
       try {
         fs.rmSync(partPath, { force: true });

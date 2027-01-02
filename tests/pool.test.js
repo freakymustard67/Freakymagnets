@@ -139,7 +139,8 @@ describe('multi-box storage pool', () => {
       MIN_FREE_DISK_BYTES: '0',
     }, { skipDotEnv: true });
 
-    const { app, cache, leecher, sseHub } = createApp({ config, maintenanceIntervalMs: 0 });
+    const { app, cache, leecher, sseHub, pool } = createApp({ config, maintenanceIntervalMs: 0 });
+    pool.chunkBytes = 1024;
     const appServer = http.createServer(app);
     servers.push(appServer);
     const appUrl = await listenServer(appServer);

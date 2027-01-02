@@ -36,6 +36,9 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
     onlineCount: document.getElementById('poolOnlineCount'),
     bulkInput: document.getElementById('poolBulkGbInput'),
     bulkBtn: document.getElementById('poolBulkApplyBtn'),
+    moveAllBtn: document.getElementById('poolMoveAllBtn'),
+    autoToggleBtn: document.getElementById('poolAutoToggleBtn'),
+    maintenanceBanner: document.getElementById('poolMaintenanceBanner'),
     probeBtn: document.getElementById('poolProbeBtn'),
     addToggleBtn: document.getElementById('poolAddToggleBtn'),
     addForm: document.getElementById('poolAddForm'),
@@ -161,6 +164,23 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
       els.summary.textContent = nodes.length <= 1
         ? 'Add peer boxes below or adjust the primary box quota.'
         : `${fmtBytes(totalUsed)} used across ${nodes.length} boxes (${online} online).`;
+    }
+
+    if (els.autoToggleBtn) {
+      const autoOn = poolData.autoPool !== false;
+      els.autoToggleBtn.textContent = `Auto-Pool: ${autoOn ? 'On' : 'Off'}`;
+      els.autoToggleBtn.setAttribute('data-enabled', autoOn ? '1' : '0');
+    }
+    if (els.maintenanceBanner) {
+      const transfers = Array.isArray(poolData.transfers) ? poolData.transfers : [];
+      const paused = Boolean(poolData.maintenancePaused || transfers.length > 0);
+      els.maintenanceBanner.hidden = !paused;
+      if (paused) {
+        const detail = transfers.length > 0
+          ? transfers.map((t) => `${Math.round((t.progress || 0) * 100)}% → ${t.label}`).join(', ')
+          : 'finalizing transfer';
+        els.maintenanceBanner.textContent = `Pool transfer in progress (${detail}) — maintenance paused so active streams stay safe.`;
+      }
     }
 
     if (els.list) {
@@ -293,6 +313,38 @@ export function createPoolController({ apiFetch, showToast, onPoolChanged } = {}
         showToast(err?.message || 'Failed to apply bulk quota', 'error');
       } finally {
         els.bulkBtn.disabled = false;
+      }
+    });
+
+    els.moveAllBtn?.addEventListener('click', async () => {
+      els.moveAllBtn.disabled = true;
+      try {
+        const res = await apiFetch('/api/pool/move-all', { method: 'POST' });
+        poolData = res.pool;
+        lastRenderSig = '';
+        render();
+        const count = Array.isArray(res.queued) ? res.queued.length : 0;
+        showToast(count > 0 ? `Queued ${count} file${count === 1 ? '' : 's'} to move into the pool.` : 'All eligible files are already in the pool.', 'success');
+        if (typeof onPoolChanged === 'function') onPoolChanged(poolData);
+      } catch (err) {
+        showToast(err?.message || 'Failed to queue pool transfer', 'error');
+      } finally {
+        els.moveAllBtn.disabled = false;
+      }
+    });
+
+    els.autoToggleBtn?.addEventListener('click', async () => {
+      const nextVal = els.autoToggleBtn.getAttribute('data-enabled') !== '1';
+      try {
+        const res = await apiFetch('/api/pool/settings', {
+          method: 'POST',
+          body: { autoPool: nextVal },
+        });
+        poolData = res.pool;
+        render();
+        showToast(`Auto-Pool ${nextVal ? 'enabled' : 'disabled'}.`, 'info');
+      } catch (err) {
+        showToast(err?.message || 'Failed to update Auto-Pool', 'error');
       }
     });
 

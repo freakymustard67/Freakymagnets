@@ -12,6 +12,8 @@ import { isValidJobId, safeFilename } from './torrent-parser.js';
 
 export const LOCAL_NODE_ID = 'local';
 export const DEFAULT_NODE_QUOTA_GB = 25;
+export const POOL_UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024; // 64 MiB (safe under Cloudflare 100 MB Free limit)
+const CHUNK_RETRY_ATTEMPTS = 3;
 const DEFAULT_POOL_CONFIG_FILENAME = 'pool-config.json';
 const PROBE_TIMEOUT_MS = 5_000;
 const PROBE_CACHE_TTL_MS = 10_000;
@@ -124,6 +126,115 @@ function requestJson(urlString, { method = 'GET', secret = '', body = null, time
   });
 }
 
+function uploadChunkToNode({ urlString, secret, filePath, start, end }) {
+  const length = end - start + 1;
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlString);
+    const transport = url.protocol === 'https:' ? https : http;
+    const headers = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(length),
+      ...(secret ? { Authorization: `Bearer ${secret}` } : {}),
+    };
+    const req = transport.request(url, { method: 'PUT', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try {
+          json = text ? JSON.parse(text) : null;
+        } catch {
+          // ignore
+        }
+        if ((res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300) {
+          resolve({ status: res.statusCode, json });
+        } else {
+          const msg = json?.error || `Peer chunk upload failed (HTTP ${res.statusCode})`;
+          const err = httpError(res.statusCode === 507 ? 507 : 502, msg, json?.code || 'POOL_UPLOAD_FAILED');
+          err.retryable = res.statusCode === 502 || res.statusCode === 503 || res.statusCode === 504 || res.statusCode === 429;
+          reject(err);
+        }
+      });
+    });
+    req.setTimeout(120_000, () => {
+      const err = new Error('Peer chunk upload timed out');
+      err.retryable = true;
+      req.destroy(err);
+    });
+    req.on('error', (err) => {
+      const wrapped = httpError(502, `Peer upload error: ${err.message}`, 'POOL_UPLOAD_ERROR');
+      wrapped.retryable = true;
+      reject(wrapped);
+    });
+
+    const rs = fs.createReadStream(filePath, { start, end });
+    rs.on('error', (err) => {
+      req.destroy(err);
+      reject(err);
+    });
+    rs.pipe(req);
+  });
+}
+
+async function uploadFileChunkedToNode({
+  baseUrl,
+  id,
+  filename,
+  secret,
+  filePath,
+  sizeBytes,
+  chunkBytes = POOL_UPLOAD_CHUNK_BYTES,
+  onProgress = null,
+}) {
+  if (sizeBytes <= 0) {
+    return uploadFileToNode({
+      urlString: `${baseUrl}/node/files/${encodeURIComponent(id)}/${encodeURIComponent(filename)}`,
+      secret,
+      filePath,
+      sizeBytes,
+    });
+  }
+  const encodedId = encodeURIComponent(id);
+  const encodedName = encodeURIComponent(filename);
+  const effChunk = Math.max(1024, Math.floor(chunkBytes));
+  let offset = 0;
+
+  while (offset < sizeBytes) {
+    const end = Math.min(sizeBytes - 1, offset + effChunk - 1);
+    const chunkUrl = `${baseUrl}/node/files/${encodedId}/${encodedName}/chunks/${offset}`;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= CHUNK_RETRY_ATTEMPTS; attempt += 1) {
+      try {
+        await uploadChunkToNode({ urlString: chunkUrl, secret, filePath, start: offset, end });
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (!err.retryable || attempt >= CHUNK_RETRY_ATTEMPTS) break;
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    }
+    if (lastErr) throw lastErr;
+    offset = end + 1;
+    if (typeof onProgress === 'function') {
+      onProgress(offset, sizeBytes);
+    }
+  }
+
+  const commitUrl = `${baseUrl}/node/files/${encodedId}/${encodedName}/commit`;
+  const resp = await requestJson(commitUrl, {
+    method: 'POST',
+    secret,
+    body: { sizeBytes },
+    timeoutMs: 30_000,
+  });
+  if (resp.status < 200 || resp.status >= 300) {
+    throw httpError(502, resp.json?.error || `Peer commit failed (HTTP ${resp.status})`, 'POOL_COMMIT_FAILED');
+  }
+  return { status: resp.status, json: resp.json };
+}
+
 function uploadFileToNode({ urlString, secret, filePath, sizeBytes }) {
   return new Promise((resolve, reject) => {
     const url = new URL(urlString);
@@ -221,8 +332,15 @@ export class PoolManager {
     this.nodes = [];
     this.localQuotaBytes = null;
     this.localEnabled = true;
+    this.autoPool = true;
     this.probeCache = new Map();
     this.movingIds = new Set();
+    this.transferProgress = new Map();
+    this.autoQueue = [];
+    this.autoDraining = false;
+    this.pendingCleanupIds = new Set();
+    this.cleanupTimer = null;
+    this.chunkBytes = POOL_UPLOAD_CHUNK_BYTES;
   }
 
   init() {
@@ -245,6 +363,9 @@ export class PoolManager {
       }
       if (typeof raw?.localEnabled === 'boolean') {
         this.localEnabled = raw.localEnabled;
+      }
+      if (typeof raw?.autoPool === 'boolean') {
+        this.autoPool = raw.autoPool;
       }
       if (Number.isFinite(raw?.localQuotaBytes) && raw.localQuotaBytes >= 0) {
         this.localQuotaBytes = Math.floor(raw.localQuotaBytes);
@@ -289,6 +410,7 @@ export class PoolManager {
       localLabel: this.localLabel,
       localEnabled: this.localEnabled,
       localQuotaBytes: this.localQuotaBytes,
+      autoPool: this.autoPool,
       nodes: this.nodes.map((node) => ({
         id: node.id,
         label: node.label,
@@ -489,17 +611,127 @@ export class PoolManager {
       enabledCount,
       peerCount,
       nodeCount: allNodes.length,
+      autoPool: this.autoPool,
+      maintenancePaused: this.movingIds.size > 0 || this.pendingCleanupIds.size > 0,
+      movingIds: [...this.movingIds],
+      queuedIds: [...this.autoQueue],
     };
   }
 
   getStatus() {
     const nodes = [this._localNodeSnapshot(), ...this.nodes.map((n) => this._peerNodeSnapshot(n))];
     const summary = this.getSummary();
+    const transfers = [];
+    for (const [id, info] of this.transferProgress.entries()) {
+      transfers.push({ id, ...info });
+    }
     return {
       ...summary,
-      movingIds: [...this.movingIds],
+      transfers,
       nodes,
     };
+  }
+
+  isBusy() {
+    return this.movingIds.size > 0 || this.pendingCleanupIds.size > 0;
+  }
+
+  getTransferFor(id) {
+    return this.transferProgress.get(id) || null;
+  }
+
+  setAutoPool(enabled) {
+    this.autoPool = Boolean(enabled);
+    this._saveConfig();
+    return this.getStatus();
+  }
+
+  hasEnabledPeers() {
+    return this.nodes.some((n) => n.enabled);
+  }
+
+  enqueueAutoMove(id) {
+    if (!this.autoPool || !this.hasEnabledPeers() || !isValidJobId(id)) return false;
+    if (this.movingIds.has(id) || this.autoQueue.includes(id)) return false;
+    const entry = this.cache.getEntry(id);
+    if (!entry || entry.status !== 'ready') return false;
+    if (entry.storageNode?.nodeId || entry.offload?.state) return false;
+    this.autoQueue.push(id);
+    this._drainAutoQueue();
+    return true;
+  }
+
+  _drainAutoQueue() {
+    if (this.autoDraining) return;
+    this.autoDraining = true;
+    (async () => {
+      try {
+        while (this.autoQueue.length > 0) {
+          const nextId = this.autoQueue.shift();
+          try {
+            await this.moveEntryToNode(nextId, null);
+          } catch (err) {
+            this.logger.warn?.(`[pool] auto-move failed for ${nextId}: ${err?.message || err}`);
+          }
+        }
+      } finally {
+        this.autoDraining = false;
+      }
+    })();
+  }
+
+  moveAllLocalToPool() {
+    const queued = [];
+    for (const entry of this.cache.listEntries()) {
+      if (entry.status !== 'ready') continue;
+      if (entry.storageNode?.nodeId) continue;
+      if (entry.offload?.state === 'offloaded' || entry.offload?.state === 'uploading' || entry.offload?.state === 'restoring' || entry.offload?.state === 'queued') {
+        continue;
+      }
+      if (this.enqueueAutoMove(entry.id)) {
+        queued.push(entry.id);
+      }
+    }
+    return { queued, status: this.getStatus() };
+  }
+
+  _scheduleDeferredCleanup(id) {
+    this.pendingCleanupIds.add(id);
+    if (this.cleanupTimer) return;
+    this.cleanupTimer = setInterval(() => {
+      for (const pendingId of [...this.pendingCleanupIds]) {
+        const activeStreams = this.leecher?._hasActiveStreams?.(pendingId);
+        if (activeStreams) continue;
+        const entry = this.cache.getEntry(pendingId);
+        if (entry?.storageNode?.nodeId) {
+          const entryDir = this.cache.resolveEntryDir(pendingId);
+          if (entryDir && fs.existsSync(entryDir)) {
+            try {
+              fs.rmSync(entryDir, { recursive: true, force: true });
+            } catch {
+              // retry next tick
+              continue;
+            }
+          }
+          this.cache.refreshUsedBytes();
+          this.cache.saveSync();
+        }
+        this.pendingCleanupIds.delete(pendingId);
+      }
+      if (this.pendingCleanupIds.size === 0 && this.cleanupTimer) {
+        clearInterval(this.cleanupTimer);
+        this.cleanupTimer = null;
+      }
+    }, 3000);
+    if (typeof this.cleanupTimer.unref === 'function') this.cleanupTimer.unref();
+  }
+
+  async waitForIdle(timeoutMs = 120_000) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.movingIds.size > 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    return this.movingIds.size === 0;
   }
 
   async addNode({ id, label, url, secret = '', quotaBytes, quotaGb, enabled = true } = {}) {
@@ -714,13 +946,31 @@ export class PoolManager {
     }
 
     this.movingIds.add(id);
+    this.transferProgress.set(id, {
+      nodeId: target.id,
+      label: target.label,
+      uploadedBytes: 0,
+      totalBytes: sizeBytes,
+      progress: 0,
+    });
     try {
-      const uploadUrl = `${target.url}/node/files/${encodeURIComponent(id)}/${encodeURIComponent(filename)}`;
-      const result = await uploadFileToNode({
-        urlString: uploadUrl,
+      const result = await uploadFileChunkedToNode({
+        baseUrl: target.url,
+        id,
+        filename,
         secret: target.secret,
         filePath,
         sizeBytes,
+        chunkBytes: this.chunkBytes,
+        onProgress: (uploadedBytes, totalBytes) => {
+          this.transferProgress.set(id, {
+            nodeId: target.id,
+            label: target.label,
+            uploadedBytes,
+            totalBytes,
+            progress: totalBytes > 0 ? Number((uploadedBytes / totalBytes).toFixed(4)) : 1,
+          });
+        },
       });
       if (Number(result.json?.sizeBytes) !== sizeBytes) {
         throw httpError(502, 'Byte count mismatch after peer upload');
@@ -739,18 +989,24 @@ export class PoolManager {
         sizeBytes: 0,
         storageNode,
       });
-
-      // Remove local copy only AFTER verified upload & metadata update.
-      const entryDir = this.cache.resolveEntryDir(id);
-      if (entryDir && fs.existsSync(entryDir)) {
-        fs.rmSync(entryDir, { recursive: true, force: true });
-      }
-      this.cache.refreshUsedBytes();
       this.cache.saveSync();
+
+      // Defer deleting local file if active streams are currently reading it!
+      if (this.leecher?._hasActiveStreams?.(id)) {
+        this._scheduleDeferredCleanup(id);
+      } else {
+        const entryDir = this.cache.resolveEntryDir(id);
+        if (entryDir && fs.existsSync(entryDir)) {
+          fs.rmSync(entryDir, { recursive: true, force: true });
+        }
+        this.cache.refreshUsedBytes();
+        this.cache.saveSync();
+      }
       await this.probeNode(target.id, { force: true });
       return { ok: true, id, storageNode };
     } finally {
       this.movingIds.delete(id);
+      this.transferProgress.delete(id);
     }
   }
 
